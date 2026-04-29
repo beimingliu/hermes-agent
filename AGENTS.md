@@ -67,6 +67,38 @@ hermes-agent/
 `gateway.log` when running the gateway. Profile-aware via `get_hermes_home()`.
 Browse with `hermes logs [--follow] [--level ...] [--session ...]`.
 
+## Official vs User Skills
+
+Keep upstream Hermes code and user state separate to avoid `git pull` conflicts.
+
+- **Official/bundled skills:** `<repo>/skills/<category>/<name>/SKILL.md`
+  - Use only for skills intended to ship with Hermes or be proposed upstream.
+  - Validate, test, stage, and commit these changes like source code.
+- **User-global skills:** `~/.hermes/skills/<category-or-name>/<name>/SKILL.md`
+  - Use for personal skills, community imports, experiments, and private workflows.
+  - Manage with `hermes skills install/update/uninstall` or `skill_manage`.
+  - Do not commit these into the Hermes repo.
+- **Profile-specific bot skills:** `~/.hermes/profiles/<profile>/skills/...`
+  - Use when only one bot/profile should see a skill.
+  - Prefer this for work/personal/prod bot separation.
+
+Recommended update model:
+
+```bash
+# Update official application code
+cd <repo>
+git fetch origin
+git rebase origin/main   # or: git pull --rebase
+
+# Update installed user/community skills separately
+hermes skills update
+hermes -p <profile> skills update
+```
+
+Do not edit bundled skills for local customization. Copy or install a user override instead. Treat resolution order as: profile skills > user-global skills > bundled skills. If code does not yet enforce an override rule you need, implement that explicitly rather than relying on duplicate names.
+
+For user-owned skill collections, keep a separate repo such as `~/hermes-user-skills/` and install or symlink into `~/.hermes/skills/` or a profile skill directory. This keeps personal changes versioned without polluting the upstream checkout.
+
 ## File Dependency Chain
 
 ```
