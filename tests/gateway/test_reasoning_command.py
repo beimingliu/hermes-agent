@@ -105,6 +105,34 @@ class TestReasoningCommand:
         assert runner._show_reasoning is True
 
     @pytest.mark.asyncio
+    async def test_reasoning_status_uses_platform_display_override(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        config_path.write_text(
+            "agent:\n  reasoning_effort: high\n"
+            "display:\n"
+            "  show_reasoning: false\n"
+            "  platforms:\n"
+            "    slack:\n"
+            "      show_reasoning: true\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+
+        runner = _make_runner()
+        runner._show_reasoning = False
+
+        result = await runner._handle_reasoning_command(
+            _make_event("/reasoning", platform=Platform.SLACK)
+        )
+
+        assert "**Effort:** `high`" in result
+        assert "**Display:** on ✓" in result
+        assert runner._show_reasoning is True
+
+    @pytest.mark.asyncio
     async def test_handle_reasoning_command_updates_config_and_cache(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / "hermes"
         hermes_home.mkdir()
