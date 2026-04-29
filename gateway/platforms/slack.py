@@ -168,6 +168,67 @@ def _extract_text_from_slack_blocks(blocks: list) -> str:
     return "\n".join(parts)
 
 
+def _slack_bang_alias_to_slash(text: str, config: Any = None) -> tuple[str, bool]:
+    """Rewrite Slack thread-safe ``!command`` aliases to ``/command``.
+
+    Slack slash commands are not delivered from thread replies.  For Slack only,
+    allow users to type ``!reasoning xhigh`` (or any other existing gateway,
+    plugin, skill, or quick command) as a normal message and route it through
+    the same gateway command dispatcher as ``/reasoning xhigh``.  Unknown
+    ``!words`` remain normal text so ordinary exclamations are not hijacked.
+    """
+    if not text.startswith("!"):
+        return text, False
+
+    body = text[1:]
+    if not body or body.startswith((" ", "\t", "!")):
+        return text, False
+
+    parts = body.split(maxsplit=1)
+    raw_name = parts[0].strip().lower()
+    args = parts[1] if len(parts) > 1 else ""
+    if not raw_name or "/" in raw_name:
+        return text, False
+    if "@" in raw_name:
+        raw_name = raw_name.split("@", 1)[0]
+    normalized_name = raw_name.replace("_", "-")
+
+    exists = False
+    try:
+        from hermes_cli.commands import is_gateway_known_command, resolve_command
+
+        cmd_def = resolve_command(normalized_name) or resolve_command(raw_name)
+        canonical = cmd_def.name if cmd_def else normalized_name
+        exists = is_gateway_known_command(canonical) or is_gateway_known_command(normalized_name)
+    except Exception:
+        exists = False
+
+    if not exists:
+        try:
+            from agent.skill_commands import get_skill_commands, resolve_skill_command_key
+
+            skill_cmds = get_skill_commands()
+            exists = resolve_skill_command_key(normalized_name) in skill_cmds
+        except Exception:
+            exists = False
+
+    if not exists:
+        try:
+            quick_commands = getattr(config, "quick_commands", None)
+            if quick_commands is None:
+                extra = getattr(config, "extra", {}) or {}
+                quick_commands = extra.get("quick_commands", {})
+            exists = isinstance(quick_commands, dict) and normalized_name in quick_commands
+        except Exception:
+            exists = False
+
+    if not exists:
+        return text, False
+
+    rewritten = f"/{raw_name} {args}".strip()
+    return rewritten, True
+
+
 def _serialize_slack_blocks_for_agent(blocks: list, max_chars: int = 6000) -> str:
     """Return a compact, redacted JSON view of the current message's Block Kit payload."""
     if not blocks:
@@ -1961,9 +2022,29 @@ class SlackAdapter(BasePlatformAdapter):
                     for t in to_remove:
                         self._mentioned_threads.discard(t)
 
+        # Determine message type before optional thread-context injection.
+        # Slack does not deliver slash-command payloads from thread replies, so
+        # support a Slack-only ``!command`` text alias for any existing command.
+        # Match only against the direct plain text (after mention stripping),
+        # not block-extracted quoted text, so forwarded ``!reasoning`` snippets
+        # do not become commands accidentally.
+        msg_type = MessageType.TEXT
+        direct_text = original_text or ""
+        if is_mentioned and bot_uid:
+            direct_text = direct_text.replace(f"<@{bot_uid}>", "").strip()
+        if direct_text.startswith("/"):
+            msg_type = MessageType.COMMAND
+        else:
+            rewritten_text, is_bang_command = _slack_bang_alias_to_slash(direct_text, self.config)
+            if is_bang_command:
+                text = rewritten_text
+                msg_type = MessageType.COMMAND
+
         # When entering a thread for the first time (no existing session),
         # fetch thread context so the agent understands the conversation.
-        if is_thread_reply and not self._has_active_session_for_thread(
+        # Do not prepend context to commands: command parsing requires the
+        # command token to stay at the very beginning of MessageEvent.text.
+        if msg_type != MessageType.COMMAND and is_thread_reply and not self._has_active_session_for_thread(
             channel_id=channel_id,
             thread_ts=event_thread_ts,
             user_id=user_id,
@@ -1976,11 +2057,6 @@ class SlackAdapter(BasePlatformAdapter):
             )
             if thread_context:
                 text = thread_context + text
-
-        # Determine message type
-        msg_type = MessageType.TEXT
-        if (original_text or "").startswith("/"):
-            msg_type = MessageType.COMMAND
 
         # Handle file attachments
         media_urls = []

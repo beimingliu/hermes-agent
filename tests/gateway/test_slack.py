@@ -1085,6 +1085,75 @@ class TestIncomingDocumentHandling:
         assert msg_event.message_type == MessageType.TEXT
         assert "> /deploy now" in msg_event.text
 
+    @pytest.mark.asyncio
+    async def test_bang_command_alias_rewrites_known_command_in_dm(self, adapter):
+        """Slack !command aliases should dispatch like slash commands in DMs."""
+        event = self._make_event(text="!reasoning xhigh")
+
+        await adapter._handle_slack_message(event)
+
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.message_type == MessageType.COMMAND
+        assert msg_event.text == "/reasoning xhigh"
+        assert msg_event.get_command() == "reasoning"
+        assert msg_event.get_command_args() == "xhigh"
+
+    @pytest.mark.asyncio
+    async def test_bang_command_alias_rewrites_after_channel_mention(self, adapter):
+        """Mentioned Slack channel messages can use !commands without slash support."""
+        event = self._make_event(
+            text="<@U_BOT> !help",
+            channel_type="channel",
+        )
+        event["channel"] = "C123"
+
+        await adapter._handle_slack_message(event)
+
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.message_type == MessageType.COMMAND
+        assert msg_event.text == "/help"
+        assert msg_event.get_command() == "help"
+
+    @pytest.mark.asyncio
+    async def test_unknown_bang_text_remains_normal_message(self, adapter):
+        """Unknown !words should not be hijacked as commands."""
+        event = self._make_event(text="!not-a-real-command please ignore")
+
+        await adapter._handle_slack_message(event)
+
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.message_type == MessageType.TEXT
+        assert msg_event.text == "!not-a-real-command please ignore"
+
+    @pytest.mark.asyncio
+    async def test_quoted_bang_command_text_does_not_change_message_type(self, adapter):
+        """Quoted !command-like content should not convert a normal message into a command."""
+        event = self._make_event(
+            text="",
+            blocks=[
+                {
+                    "type": "rich_text",
+                    "elements": [
+                        {
+                            "type": "rich_text_quote",
+                            "elements": [
+                                {
+                                    "type": "rich_text_section",
+                                    "elements": [{"type": "text", "text": "!reasoning xhigh"}],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        )
+
+        await adapter._handle_slack_message(event)
+
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.message_type == MessageType.TEXT
+        assert "> !reasoning xhigh" in msg_event.text
+
 
 # ---------------------------------------------------------------------------
 # TestMessageRouting
