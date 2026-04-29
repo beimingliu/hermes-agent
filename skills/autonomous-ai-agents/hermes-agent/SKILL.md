@@ -236,7 +236,7 @@ The registry of record is `hermes_cli/commands.py` — every consumer
 ### Session Control
 ```
 /new (/reset)        Fresh session
-/clear               Clear screen + new session (CLI)
+/clear               Clear chat/screen + new session
 /retry               Resend last message
 /undo                Remove last exchange
 /title [name]        Name the session

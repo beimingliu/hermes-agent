@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 # become visible instead of piling up as NULL session titles.
 FailureCallback = Callable[[str, BaseException], None]
 TitleCallback = Callable[[str], None]
+SuccessCallback = Callable[[str], None]
 
 _TITLE_PROMPT = (
     "Generate a short, descriptive title (3-7 words) for a conversation that starts with the "
@@ -92,6 +93,7 @@ def auto_title_session(
     failure_callback: Optional[FailureCallback] = None,
     main_runtime: dict = None,
     title_callback: Optional[TitleCallback] = None,
+    success_callback: Optional[SuccessCallback] = None,
 ) -> None:
     """Generate and set a session title if one doesn't already exist.
 
@@ -108,6 +110,16 @@ def auto_title_session(
     try:
         existing = session_db.get_session_title(session_id)
         if existing:
+            if title_callback is not None:
+                try:
+                    title_callback(existing)
+                except Exception:
+                    logger.debug("Title title_callback raised", exc_info=True)
+            if success_callback is not None:
+                try:
+                    success_callback(existing)
+                except Exception:
+                    logger.debug("Title success_callback raised", exc_info=True)
             return
     except Exception:
         return
@@ -128,6 +140,13 @@ def auto_title_session(
                 logger.debug("Auto-title callback failed", exc_info=True)
     except Exception as e:
         logger.debug("Failed to set auto-generated title: %s", e)
+        return
+
+    if success_callback is not None:
+        try:
+            success_callback(title)
+        except Exception:
+            logger.debug("Title success_callback raised", exc_info=True)
 
 
 def maybe_auto_title(
@@ -139,6 +158,7 @@ def maybe_auto_title(
     failure_callback: Optional[FailureCallback] = None,
     main_runtime: dict = None,
     title_callback: Optional[TitleCallback] = None,
+    success_callback: Optional[SuccessCallback] = None,
 ) -> None:
     """Fire-and-forget title generation after the first exchange.
 
@@ -164,6 +184,7 @@ def maybe_auto_title(
             "failure_callback": failure_callback,
             "main_runtime": main_runtime,
             "title_callback": title_callback,
+            "success_callback": success_callback,
         },
         daemon=True,
         name="auto-title",

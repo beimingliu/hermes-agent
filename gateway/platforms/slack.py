@@ -888,6 +888,35 @@ class SlackAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.debug("[Slack] assistant.threads.setStatus clear failed: %s", e)
 
+    async def set_thread_title(self, chat_id: str, thread_ts: str, title: str) -> None:
+        """Set the visible Slack AI Assistant thread title.
+
+        Slack initializes assistant threads as "New Assistant Thread". Hermes
+        already auto-generates a session title after the first exchange; this
+        mirrors that title back to Slack so the thread list is readable.
+        """
+        if not self._app or not chat_id or not thread_ts or not title:
+            return
+
+        # Slack assistant thread titles are short labels. Keep our DB title
+        # intact but trim the platform-side value defensively.
+        title = str(title).strip()
+        if len(title) > 80:
+            title = title[:77].rstrip() + "..."
+        if not title:
+            return
+
+        try:
+            await self._get_client(chat_id).assistant_threads_setTitle(
+                channel_id=chat_id,
+                thread_ts=thread_ts,
+                title=title,
+            )
+        except Exception as e:
+            # Missing assistant:write scope or non-assistant contexts should not
+            # affect message delivery; the session DB title is still set.
+            logger.debug("[Slack] assistant.threads.setTitle failed: %s", e)
+
     def _dm_top_level_threads_as_sessions(self) -> bool:
         """Whether top-level Slack DMs get per-message session threads.
 

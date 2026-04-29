@@ -257,6 +257,11 @@ Then in Slack:
 4. **Save**. Slack will prompt to reinstall the app if scopes or slash
    commands changed.
 
+If Slackbot says a command like `/clear` is "not a valid command", Slack
+rejected it before Hermes saw the message. Refresh the app manifest as
+above, or use the legacy `/hermes clear` form until the native slash is
+registered in Slack.
+
 ### Legacy `/hermes <subcommand>` still works
 
 For backward compatibility with older manifests, you can still type

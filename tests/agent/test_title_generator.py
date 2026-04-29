@@ -128,6 +128,23 @@ class TestAutoTitleSession:
             auto_title_session(db, "sess-1", "hi", "hello")
             gen.assert_not_called()
 
+    def test_invokes_success_callback_for_existing_title(self):
+        db = MagicMock()
+        db.get_session_title.return_value = "Existing Title"
+        captured = []
+
+        with patch("agent.title_generator.generate_title") as gen:
+            auto_title_session(
+                db,
+                "sess-1",
+                "hi",
+                "hello",
+                success_callback=captured.append,
+            )
+            gen.assert_not_called()
+
+        assert captured == ["Existing Title"]
+
     def test_generates_and_sets_title(self):
         db = MagicMock()
         db.get_session_title.return_value = None
@@ -150,6 +167,22 @@ class TestAutoTitleSession:
             )
         db.set_session_title.assert_called_once_with("sess-1", "Readable Session")
         assert seen == ["Readable Session"]
+
+    def test_invokes_success_callback_after_setting_title(self):
+        db = MagicMock()
+        db.get_session_title.return_value = None
+        captured = []
+
+        with patch("agent.title_generator.generate_title", return_value="New Title"):
+            auto_title_session(
+                db,
+                "sess-1",
+                "hi",
+                "hello",
+                success_callback=captured.append,
+            )
+
+        assert captured == ["New Title"]
 
     def test_skips_if_generation_fails(self):
         db = MagicMock()
@@ -204,6 +237,7 @@ class TestMaybeAutoTitle:
                 failure_callback=None,
                 main_runtime=None,
                 title_callback=None,
+                success_callback=None,
             )
 
     def test_forwards_failure_callback_to_worker(self):
@@ -230,6 +264,7 @@ class TestMaybeAutoTitle:
                 failure_callback=_cb,
                 main_runtime=None,
                 title_callback=None,
+                success_callback=None,
             )
 
     def test_skips_if_no_response(self):

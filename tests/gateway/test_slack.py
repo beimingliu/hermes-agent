@@ -1301,6 +1301,33 @@ class TestSendTyping:
         assert adapter._active_status_threads["C123"] == "parent_ts"
 
 
+class TestSetThreadTitle:
+    """Test Slack AI Assistant thread title updates."""
+
+    @pytest.mark.asyncio
+    async def test_sets_assistant_thread_title(self, adapter):
+        adapter._app.client.assistant_threads_setTitle = AsyncMock()
+        await adapter.set_thread_title("D123", "171.000", "Restaurant Recommendations")
+        adapter._app.client.assistant_threads_setTitle.assert_called_once_with(
+            channel_id="D123",
+            thread_ts="171.000",
+            title="Restaurant Recommendations",
+        )
+
+    @pytest.mark.asyncio
+    async def test_noop_without_thread(self, adapter):
+        adapter._app.client.assistant_threads_setTitle = AsyncMock()
+        await adapter.set_thread_title("D123", "", "Restaurant Recommendations")
+        adapter._app.client.assistant_threads_setTitle.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_handles_missing_scope_gracefully(self, adapter):
+        adapter._app.client.assistant_threads_setTitle = AsyncMock(
+            side_effect=Exception("missing_scope")
+        )
+        await adapter.set_thread_title("D123", "171.000", "Restaurant Recommendations")
+
+
 # ---------------------------------------------------------------------------
 # TestFormatMessage — Markdown → mrkdwn conversion
 # ---------------------------------------------------------------------------

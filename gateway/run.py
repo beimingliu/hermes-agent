@@ -5185,14 +5185,14 @@ class GatewayRunner:
                 logger.info("STOP for session %s — agent interrupted, session lock released", _quick_key)
                 return EphemeralReply("⚡ Stopped. You can continue this session.")
 
-            # /reset and /new must bypass the running-agent guard so they
+            # /reset, /new, and /clear must bypass the running-agent guard so they
             # actually dispatch as commands instead of being queued as user
             # text (which would be fed back to the agent with the same
             # broken history — #2170).  Interrupt the agent first, then
             # clear the adapter's pending queue so the stale "/reset" text
             # doesn't get re-processed as a user message after the
             # interrupt completes.
-            if _cmd_def_inner and _cmd_def_inner.name == "new":
+            if _cmd_def_inner and _cmd_def_inner.name in ("new", "clear"):
                 # Clear any pending messages so the old text doesn't replay
                 await self._interrupt_and_clear_session(
                     _quick_key,
@@ -5543,6 +5543,9 @@ class GatewayRunner:
         if canonical == "new":
             if self._is_telegram_topic_root_lobby(source):
                 return self._telegram_topic_root_new_message()
+            return await self._handle_reset_command(event)
+
+        if canonical == "clear":
             return await self._handle_reset_command(event)
 
         if canonical == "topic":
@@ -13548,6 +13551,28 @@ class GatewayRunner:
             except Exception as _e:
                 logger.debug("status_callback error (%s): %s", event_type, _e)
 
+        def _thread_title_success_callback(title: str) -> None:
+            """Mirror auto-generated session titles to platform-native thread UI."""
+            if not title or not _run_still_current():
+                return
+            try:
+                adapter = self.adapters.get(source.platform)
+                set_thread_title = getattr(adapter, "set_thread_title", None)
+                if not callable(set_thread_title):
+                    return
+                # Slack Assistant threads need the root thread_ts. For top-level
+                # DM messages, source.thread_id may be empty, so use the triggering
+                # message id; replies already carry source.thread_id.
+                thread_ts = source.thread_id or event_message_id
+                if not thread_ts:
+                    return
+                asyncio.run_coroutine_threadsafe(
+                    set_thread_title(source.chat_id, thread_ts, title),
+                    _loop_for_step,
+                )
+            except Exception as _e:
+                logger.debug("thread title callback error: %s", _e)
+
         def run_sync():
             # The conditional re-assignment of `message` further below
             # (prepending model-switch notes) makes Python treat it as a
@@ -14252,6 +14277,7 @@ class GatewayRunner:
                             effective_session_id,
                             title,
                         )
+                    maybe_auto_title_kwargs["success_callback"] = _thread_title_success_callback
                     maybe_auto_title(
                         self._session_db,
                         effective_session_id,
