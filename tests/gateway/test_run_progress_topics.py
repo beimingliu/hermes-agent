@@ -19,6 +19,7 @@ class ProgressCaptureAdapter(BasePlatformAdapter):
         super().__init__(PlatformConfig(enabled=True, token="***"), platform)
         self.sent = []
         self.edits = []
+        self.deletes = []
         self.typing = []
 
     async def connect(self) -> bool:
@@ -48,6 +49,10 @@ class ProgressCaptureAdapter(BasePlatformAdapter):
         )
         return SendResult(success=True, message_id=message_id)
 
+    async def delete_message(self, chat_id, message_id) -> bool:
+        self.deletes.append({"chat_id": chat_id, "message_id": message_id})
+        return True
+
     async def send_typing(self, chat_id, metadata=None) -> None:
         self.typing.append({"chat_id": chat_id, "metadata": metadata})
 
@@ -65,7 +70,20 @@ class NonEditingProgressCaptureAdapter(ProgressCaptureAdapter):
         raise AssertionError("non-editable adapters should not receive edit_message calls")
 
 
+class DeleteReturnsFalseProgressCaptureAdapter(ProgressCaptureAdapter):
+    async def delete_message(self, chat_id, message_id) -> bool:
+        self.deletes.append({"chat_id": chat_id, "message_id": message_id})
+        return False
+
+
+class DeleteRaisesProgressCaptureAdapter(ProgressCaptureAdapter):
+    async def delete_message(self, chat_id, message_id) -> bool:
+        self.deletes.append({"chat_id": chat_id, "message_id": message_id})
+        raise RuntimeError("delete unavailable")
+
+
 class FakeAgent:
+
     def __init__(self, **kwargs):
         # Capture anything passed via kwargs (older code path) but don't
         # freeze it — production now assigns tool_progress_callback after
@@ -261,6 +279,7 @@ async def test_run_agent_progress_uses_event_message_id_for_slack_dm(monkeypatch
     # by default. Override via config so this test still exercises the
     # progress-callback path the Slack DM event_message_id threading depends on.
     import yaml
+
     (tmp_path / "config.yaml").write_text(
         yaml.dump({"display": {"platforms": {"slack": {"tool_progress": "all"}}}}),
         encoding="utf-8",
@@ -615,6 +634,76 @@ async def _run_with_agent(
         session_key=session_key,
     )
     return adapter, result
+
+
+@pytest.mark.asyncio
+async def test_run_agent_collapses_tool_progress_to_summary_when_configured(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        FakeAgent,
+        session_id="sess-progress-summary",
+        config_data={
+            "display": {
+                "tool_progress": "all",
+                "tool_progress_final": "summary",
+            }
+        },
+    )
+
+    assert result["final_response"] == "done"
+    assert adapter.sent
+    assert adapter.deletes == []
+    assert adapter.edits[-1]["content"] == "✅ Progress collapsed (2 updates)."
+
+
+@pytest.mark.asyncio
+async def test_run_agent_deletes_tool_progress_when_configured(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        FakeAgent,
+        session_id="sess-progress-delete",
+        config_data={
+            "display": {
+                "tool_progress": "all",
+                "tool_progress_final": "delete",
+            }
+        },
+    )
+
+    assert result["final_response"] == "done"
+    assert adapter.sent
+    assert adapter.deletes == [{"chat_id": "-1001", "message_id": "progress-1"}]
+    assert not any("Progress collapsed" in call["content"] for call in adapter.edits)
+
+
+@pytest.mark.parametrize(
+    "adapter_cls",
+    [DeleteReturnsFalseProgressCaptureAdapter, DeleteRaisesProgressCaptureAdapter],
+)
+@pytest.mark.asyncio
+async def test_run_agent_delete_progress_falls_back_to_summary_when_delete_fails(
+    monkeypatch, tmp_path, adapter_cls
+):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        FakeAgent,
+        session_id=f"sess-progress-delete-fallback-{adapter_cls.__name__}",
+        config_data={
+            "display": {
+                "tool_progress": "all",
+                "tool_progress_final": "delete",
+            }
+        },
+        adapter_cls=adapter_cls,
+    )
+
+    assert result["final_response"] == "done"
+    assert adapter.sent
+    assert adapter.deletes == [{"chat_id": "-1001", "message_id": "progress-1"}]
+    assert adapter.edits[-1]["content"] == "✅ Progress collapsed (2 updates)."
 
 
 @pytest.mark.asyncio

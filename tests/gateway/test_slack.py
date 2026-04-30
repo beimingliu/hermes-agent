@@ -2120,6 +2120,100 @@ class TestThreadReplyHandling:
         await adapter._handle_slack_message(event)
         adapter.handle_message.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_thread_context_includes_prior_markdown_file_content(self, adapter):
+        """When Hermes enters a Slack thread, prior text document attachments
+        in that thread should be downloaded and injected into the prompt.
+        """
+        thread_file = {
+            "id": "F_SPEC",
+            "mimetype": "text/markdown",
+            "name": "spec.md",
+            "url_private_download": "https://files.slack.com/spec.md",
+            "size": 26,
+        }
+        adapter._app.client.conversations_replies = AsyncMock(return_value={
+            "messages": [
+                {
+                    "ts": "123.000",
+                    "user": "U_OTHER",
+                    "text": "See attached spec",
+                    "files": [thread_file],
+                },
+                {
+                    "ts": "123.456",
+                    "user": "U_USER",
+                    "text": "please read the attached file above",
+                },
+            ]
+        })
+
+        with patch.object(adapter, "_download_slack_file_bytes", new_callable=AsyncMock) as dl, \
+             patch.object(adapter, "_resolve_user_name", new=AsyncMock(return_value="Alice")):
+            dl.return_value = b"# Thread Spec\nImportant details"
+            event = {
+                "text": "please read the attached file above",
+                "user": "U_USER",
+                "channel": "D123",
+                "channel_type": "im",
+                "ts": "123.456",
+                "thread_ts": "123.000",
+                "team": "T_TEAM",
+            }
+            await adapter._handle_slack_message(event)
+
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert "[Thread context" in msg_event.text
+        assert "[Content of spec.md]" in msg_event.text
+        assert "# Thread Spec" in msg_event.text
+        assert "please read the attached file above" in msg_event.text
+
+    @pytest.mark.asyncio
+    async def test_thread_context_resolves_slack_connect_file_stubs(self, adapter):
+        """Slack Connect file stubs in earlier thread messages should be
+        expanded through files.info before download.
+        """
+        adapter._app.client.conversations_replies = AsyncMock(return_value={
+            "messages": [
+                {
+                    "ts": "123.000",
+                    "user": "U_OTHER",
+                    "text": "Slack Connect file",
+                    "files": [{"id": "F_STUB", "file_access": "check_file_info"}],
+                },
+                {"ts": "123.456", "user": "U_USER", "text": "summarize it"},
+            ]
+        })
+        adapter._app.client.files_info = AsyncMock(return_value={
+            "ok": True,
+            "file": {
+                "id": "F_STUB",
+                "mimetype": "text/plain",
+                "name": "connect-notes.txt",
+                "url_private_download": "https://files.slack.com/connect-notes.txt",
+                "size": 19,
+            },
+        })
+
+        with patch.object(adapter, "_download_slack_file_bytes", new_callable=AsyncMock) as dl, \
+             patch.object(adapter, "_resolve_user_name", new=AsyncMock(return_value="Alice")):
+            dl.return_value = b"cross-workspace note"
+            event = {
+                "text": "summarize it",
+                "user": "U_USER",
+                "channel": "D123",
+                "channel_type": "im",
+                "ts": "123.456",
+                "thread_ts": "123.000",
+                "team": "T_TEAM",
+            }
+            await adapter._handle_slack_message(event)
+
+        adapter._app.client.files_info.assert_awaited_once_with(file="F_STUB")
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert "[Content of connect-notes.txt]" in msg_event.text
+        assert "cross-workspace note" in msg_event.text
+
 
 # ---------------------------------------------------------------------------
 # TestAssistantThreadLifecycle

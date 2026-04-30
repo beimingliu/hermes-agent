@@ -72,6 +72,56 @@ class _ThreadContextCache:
     parent_text: str = ""  # Raw text of the thread parent (for reply_to_text injection)
 
 
+@dataclass
+class _SlackFileProcessingResult:
+    """Normalized result from downloading Slack file attachments."""
+
+    media_urls: List[str] = field(default_factory=list)
+    media_types: List[str] = field(default_factory=list)
+    text_injections: List[str] = field(default_factory=list)
+    attachment_notices: List[str] = field(default_factory=list)
+
+    def prepend_to_text(self, text: str) -> str:
+        """Apply user-visible notices and text-file content to message text."""
+        additions: List[str] = []
+        if self.attachment_notices:
+            additions.append(
+                "[Slack attachment notice]\n"
+                + "\n".join(f"- {n}" for n in self.attachment_notices)
+            )
+        additions.extend(self.text_injections)
+        if additions:
+            prefix = "\n\n".join(additions)
+            return f"{prefix}\n\n{text}" if text else prefix
+        return text
+
+    def append_context_to_text(self, text: str) -> str:
+        """Append attachment context to a fetched Slack thread-history line."""
+        additions: List[str] = []
+        if self.attachment_notices:
+            additions.append(
+                "[Slack attachment notice]\n"
+                + "\n".join(f"- {n}" for n in self.attachment_notices)
+            )
+        additions.extend(self.text_injections)
+        for path, media_type in zip(self.media_urls, self.media_types):
+            basename = os.path.basename(path)
+            # Text injections already include the readable file contents; keep
+            # binary/non-text attachments discoverable by giving the agent the
+            # local cached path it can inspect with tools.
+            if media_type.startswith("text/") or media_type in {
+                "application/json", "application/xml", "application/yaml", "application/toml"
+            }:
+                continue
+            additions.append(
+                f"[Attached Slack file cached locally: {basename}; path: {path}; type: {media_type}]"
+            )
+        if additions:
+            attachment_text = "\n\n".join(additions)
+            return f"{text}\n{attachment_text}" if text else attachment_text
+        return text
+
+
 def check_slack_requirements() -> bool:
     """Check if Slack dependencies are available."""
     return SLACK_AVAILABLE
@@ -1798,6 +1848,150 @@ class SlackAdapter(BasePlatformAdapter):
         self._cache_assistant_thread_metadata(metadata)
         self._seed_assistant_thread_session(metadata)
 
+    async def _process_slack_files(
+        self,
+        files: List[Dict[str, Any]],
+        *,
+        channel_id: str,
+        team_id: str = "",
+    ) -> _SlackFileProcessingResult:
+        """Download/cache Slack file objects and return normalized context.
+
+        This single helper is used for both the current incoming event and
+        historical messages fetched from a Slack thread. Slack private URLs
+        require bot-token authenticated downloads, and Slack Connect file stubs
+        require ``files.info`` before URL fields are available.
+        """
+        result = _SlackFileProcessingResult()
+        if not files:
+            return result
+
+        for file_obj in files:
+            f = dict(file_obj or {})
+            # Slack Connect channels can return stub file objects with
+            # file_access="check_file_info" and no URL fields. Resolve those
+            # to full file objects before attempting download.
+            if f.get("file_access") == "check_file_info":
+                file_id = f.get("id")
+                if not file_id:
+                    continue
+                try:
+                    info_resp = await self._get_client(channel_id).files_info(file=file_id)
+                    if info_resp.get("ok"):
+                        f = info_resp["file"]
+                    else:
+                        detail = self._describe_slack_api_error(info_resp, file_obj=f)
+                        if detail:
+                            result.attachment_notices.append(detail)
+                            logger.warning("[Slack] %s", detail)
+                        else:
+                            logger.warning(
+                                "[Slack] files.info failed for %s: %s",
+                                file_id, info_resp.get("error"),
+                            )
+                        continue
+                except Exception as e:
+                    response = getattr(e, "response", None)
+                    detail = self._describe_slack_api_error(response, file_obj=f)
+                    if detail:
+                        result.attachment_notices.append(detail)
+                        logger.warning("[Slack] %s", detail)
+                    else:
+                        logger.warning("[Slack] files.info error for %s: %s", file_id, e, exc_info=True)
+                    continue
+
+            mimetype = f.get("mimetype", "unknown")
+            url = f.get("url_private_download") or f.get("url_private", "")
+            if not url:
+                continue
+
+            if mimetype.startswith("image/"):
+                try:
+                    ext = "." + mimetype.split("/")[-1].split(";")[0]
+                    if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+                        ext = ".jpg"
+                    cached = await self._download_slack_file(url, ext, team_id=team_id)
+                    result.media_urls.append(cached)
+                    result.media_types.append(mimetype)
+                except Exception as e:  # pragma: no cover - defensive logging
+                    detail = self._describe_slack_download_failure(e, file_obj=f)
+                    if detail:
+                        result.attachment_notices.append(detail)
+                        logger.warning("[Slack] %s", detail)
+                    else:
+                        logger.warning("[Slack] Failed to cache image from %s: %s", url, e, exc_info=True)
+                continue
+
+            if mimetype.startswith("audio/"):
+                try:
+                    ext = "." + mimetype.split("/")[-1].split(";")[0]
+                    if ext not in (".ogg", ".mp3", ".wav", ".webm", ".m4a"):
+                        ext = ".ogg"
+                    cached = await self._download_slack_file(url, ext, audio=True, team_id=team_id)
+                    result.media_urls.append(cached)
+                    result.media_types.append(mimetype)
+                except Exception as e:  # pragma: no cover - defensive logging
+                    detail = self._describe_slack_download_failure(e, file_obj=f)
+                    if detail:
+                        result.attachment_notices.append(detail)
+                        logger.warning("[Slack] %s", detail)
+                    else:
+                        logger.warning("[Slack] Failed to cache audio from %s: %s", url, e, exc_info=True)
+                continue
+
+            # Try to handle all remaining Slack files as supported documents.
+            try:
+                original_filename = f.get("name", "")
+                ext = ""
+                if original_filename:
+                    _, ext = os.path.splitext(original_filename)
+                    ext = ext.lower()
+
+                if not ext and mimetype:
+                    mime_to_ext = {v: k for k, v in SUPPORTED_DOCUMENT_TYPES.items()}
+                    ext = mime_to_ext.get(mimetype, "")
+
+                if ext not in SUPPORTED_DOCUMENT_TYPES:
+                    continue  # Skip unsupported file types silently
+
+                file_size = f.get("size", 0)
+                MAX_DOC_BYTES = 20 * 1024 * 1024
+                if not file_size or file_size > MAX_DOC_BYTES:
+                    logger.warning("[Slack] Document too large or unknown size: %s", file_size)
+                    continue
+
+                raw_bytes = await self._download_slack_file_bytes(url, team_id=team_id)
+                cached_path = cache_document_from_bytes(
+                    raw_bytes, original_filename or f"document{ext}"
+                )
+                doc_mime = SUPPORTED_DOCUMENT_TYPES[ext]
+                result.media_urls.append(cached_path)
+                result.media_types.append(doc_mime)
+                logger.debug("[Slack] Cached user document: %s", cached_path)
+
+                MAX_TEXT_INJECT_BYTES = 100 * 1024
+                TEXT_INJECT_EXTENSIONS = {
+                    ".md", ".txt", ".csv", ".log", ".json", ".xml",
+                    ".yaml", ".yml", ".toml", ".ini", ".cfg",
+                }
+                if ext in TEXT_INJECT_EXTENSIONS and len(raw_bytes) <= MAX_TEXT_INJECT_BYTES:
+                    try:
+                        text_content = raw_bytes.decode("utf-8")
+                        display_name = original_filename or f"document{ext}"
+                        display_name = re.sub(r'[^\w.\- ]', '_', display_name)
+                        result.text_injections.append(f"[Content of {display_name}]:\n{text_content}")
+                    except UnicodeDecodeError:
+                        pass
+            except Exception as e:  # pragma: no cover - defensive logging
+                detail = self._describe_slack_download_failure(e, file_obj=f)
+                if detail:
+                    result.attachment_notices.append(detail)
+                    logger.warning("[Slack] %s", detail)
+                else:
+                    logger.warning("[Slack] Failed to cache document from %s: %s", url, e, exc_info=True)
+
+        return result
+
     async def _handle_slack_message(self, event: dict) -> None:
         """Handle an incoming Slack message event."""
         # Dedup: Slack Socket Mode can redeliver events after reconnects (#4777)
@@ -2058,144 +2252,15 @@ class SlackAdapter(BasePlatformAdapter):
             if thread_context:
                 text = thread_context + text
 
-        # Handle file attachments
-        media_urls = []
-        media_types = []
-        attachment_notices: List[str] = []
-        files = event.get("files", [])
-        for f in files:
-            # Slack Connect channels return stub file objects with
-            # file_access="check_file_info" and no URL fields. We must
-            # call files.info to retrieve the full object (including url_private_download)
-            # before we can download it.
-            # https://docs.slack.dev/reference/objects/file-object/#slack_connect_files
-            if f.get("file_access") == "check_file_info":
-                file_id = f.get("id")
-                if not file_id:
-                    continue
-                try:
-                    info_resp = await self._get_client(channel_id).files_info(file=file_id)
-                    if info_resp.get("ok"):
-                        f = info_resp["file"]
-                    else:
-                        detail = self._describe_slack_api_error(info_resp, file_obj=f)
-                        if detail:
-                            attachment_notices.append(detail)
-                            logger.warning("[Slack] %s", detail)
-                        else:
-                            logger.warning(
-                                "[Slack] files.info failed for %s: %s",
-                                file_id, info_resp.get("error"),
-                            )
-                        continue
-                except Exception as e:
-                    response = getattr(e, "response", None)
-                    detail = self._describe_slack_api_error(response, file_obj=f)
-                    if detail:
-                        attachment_notices.append(detail)
-                        logger.warning("[Slack] %s", detail)
-                    else:
-                        logger.warning("[Slack] files.info error for %s: %s", file_id, e, exc_info=True)
-                    continue
-
-            mimetype = f.get("mimetype", "unknown")
-            url = f.get("url_private_download") or f.get("url_private", "")
-            if mimetype.startswith("image/") and url:
-                try:
-                    ext = "." + mimetype.split("/")[-1].split(";")[0]
-                    if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
-                        ext = ".jpg"
-                    # Slack private URLs require the bot token as auth header
-                    cached = await self._download_slack_file(url, ext, team_id=team_id)
-                    media_urls.append(cached)
-                    media_types.append(mimetype)
-                except Exception as e:  # pragma: no cover - defensive logging
-                    detail = self._describe_slack_download_failure(e, file_obj=f)
-                    if detail:
-                        attachment_notices.append(detail)
-                        logger.warning("[Slack] %s", detail)
-                    else:
-                        logger.warning("[Slack] Failed to cache image from %s: %s", url, e, exc_info=True)
-            elif mimetype.startswith("audio/") and url:
-                try:
-                    ext = "." + mimetype.split("/")[-1].split(";")[0]
-                    if ext not in (".ogg", ".mp3", ".wav", ".webm", ".m4a"):
-                        ext = ".ogg"
-                    cached = await self._download_slack_file(url, ext, audio=True, team_id=team_id)
-                    media_urls.append(cached)
-                    media_types.append(mimetype)
-                except Exception as e:  # pragma: no cover - defensive logging
-                    detail = self._describe_slack_download_failure(e, file_obj=f)
-                    if detail:
-                        attachment_notices.append(detail)
-                        logger.warning("[Slack] %s", detail)
-                    else:
-                        logger.warning("[Slack] Failed to cache audio from %s: %s", url, e, exc_info=True)
-            elif url:
-                # Try to handle as a document attachment
-                try:
-                    original_filename = f.get("name", "")
-                    ext = ""
-                    if original_filename:
-                        _, ext = os.path.splitext(original_filename)
-                        ext = ext.lower()
-
-                    # Fallback: reverse-lookup from MIME type
-                    if not ext and mimetype:
-                        mime_to_ext = {v: k for k, v in SUPPORTED_DOCUMENT_TYPES.items()}
-                        ext = mime_to_ext.get(mimetype, "")
-
-                    if ext not in SUPPORTED_DOCUMENT_TYPES:
-                        continue  # Skip unsupported file types silently
-
-                    # Check file size (Slack limit: 20 MB for bots)
-                    file_size = f.get("size", 0)
-                    MAX_DOC_BYTES = 20 * 1024 * 1024
-                    if not file_size or file_size > MAX_DOC_BYTES:
-                        logger.warning("[Slack] Document too large or unknown size: %s", file_size)
-                        continue
-
-                    # Download and cache
-                    raw_bytes = await self._download_slack_file_bytes(url, team_id=team_id)
-                    cached_path = cache_document_from_bytes(
-                        raw_bytes, original_filename or f"document{ext}"
-                    )
-                    doc_mime = SUPPORTED_DOCUMENT_TYPES[ext]
-                    media_urls.append(cached_path)
-                    media_types.append(doc_mime)
-                    logger.debug("[Slack] Cached user document: %s", cached_path)
-
-                    # Inject small text-ish files directly into the prompt so
-                    # snippets like JSON/YAML/configs are actually visible to the agent.
-                    MAX_TEXT_INJECT_BYTES = 100 * 1024
-                    TEXT_INJECT_EXTENSIONS = {
-                        ".md", ".txt", ".csv", ".log", ".json", ".xml",
-                        ".yaml", ".yml", ".toml", ".ini", ".cfg",
-                    }
-                    if ext in TEXT_INJECT_EXTENSIONS and len(raw_bytes) <= MAX_TEXT_INJECT_BYTES:
-                        try:
-                            text_content = raw_bytes.decode("utf-8")
-                            display_name = original_filename or f"document{ext}"
-                            display_name = re.sub(r'[^\w.\- ]', '_', display_name)
-                            injection = f"[Content of {display_name}]:\n{text_content}"
-                            if text:
-                                text = f"{injection}\n\n{text}"
-                            else:
-                                text = injection
-                        except UnicodeDecodeError:
-                            pass  # Binary content, skip injection
-
-                except Exception as e:  # pragma: no cover - defensive logging
-                    detail = self._describe_slack_download_failure(e, file_obj=f)
-                    if detail:
-                        attachment_notices.append(detail)
-                        logger.warning("[Slack] %s", detail)
-                    else:
-                        logger.warning("[Slack] Failed to cache document from %s: %s", url, e, exc_info=True)
-
-        if attachment_notices:
-            notice_block = "[Slack attachment notice]\n" + "\n".join(f"- {n}" for n in attachment_notices)
-            text = f"{notice_block}\n\n{text}" if text else notice_block
+        # Handle file attachments on the current incoming Slack event.
+        file_result = await self._process_slack_files(
+            event.get("files", []),
+            channel_id=channel_id,
+            team_id=team_id,
+        )
+        media_urls = file_result.media_urls
+        media_types = file_result.media_types
+        text = file_result.prepend_to_text(text)
 
         if msg_type != MessageType.COMMAND and media_types:
             if any(m.startswith("image/") for m in media_types):
@@ -2705,12 +2770,19 @@ class SlackAdapter(BasePlatformAdapter):
                     continue
 
                 msg_text = msg.get("text", "").strip()
-                if not msg_text:
-                    continue
 
                 # Strip bot mentions from context messages
-                if bot_uid:
+                if bot_uid and msg_text:
                     msg_text = msg_text.replace(f"<@{bot_uid}>", "").strip()
+
+                file_result = await self._process_slack_files(
+                    msg.get("files", []) or [],
+                    channel_id=channel_id,
+                    team_id=team_id,
+                )
+                msg_text = file_result.append_context_to_text(msg_text)
+                if not msg_text:
+                    continue
 
                 prefix = "[thread parent] " if is_parent else ""
                 display_user = msg_user or "unknown"

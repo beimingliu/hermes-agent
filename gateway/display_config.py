@@ -34,6 +34,7 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     "tool_progress": "all",
     "show_reasoning": False,
     "tool_preview_length": 0,
+    "tool_progress_final": "keep",  # keep | summary | delete
     "streaming": None,  # None = follow top-level streaming config
     # When true, delete tool-progress / "Still working..." / status bubbles
     # after the final response lands on platforms that support message
@@ -55,6 +56,7 @@ _TIER_HIGH = {
     "tool_progress": "all",
     "show_reasoning": False,
     "tool_preview_length": 40,
+    "tool_progress_final": "keep",
     "streaming": None,  # follow global
 }
 
@@ -62,6 +64,7 @@ _TIER_MEDIUM = {
     "tool_progress": "new",
     "show_reasoning": False,
     "tool_preview_length": 40,
+    "tool_progress_final": "keep",
     "streaming": None,
 }
 
@@ -69,6 +72,7 @@ _TIER_LOW = {
     "tool_progress": "off",
     "show_reasoning": False,
     "tool_preview_length": 40,
+    "tool_progress_final": "keep",
     "streaming": False,
 }
 
@@ -76,6 +80,7 @@ _TIER_MINIMAL = {
     "tool_progress": "off",
     "show_reasoning": False,
     "tool_preview_length": 0,
+    "tool_progress_final": "keep",
     "streaming": False,
 }
 
@@ -203,4 +208,26 @@ def _normalise(setting: str, value: Any) -> Any:
             return int(value)
         except (TypeError, ValueError):
             return 0
+    if setting == "tool_progress_final":
+        if value is True:
+            return "summary"
+        if value is False or value is None:
+            return "keep"
+        normalised = str(value).strip().lower()
+        aliases = {
+            "collapse": "summary",
+            "collapsed": "summary",
+            "compact": "summary",
+            "summarize": "summary",
+            "summarise": "summary",
+            "summary": "summary",
+            "delete": "delete",
+            "remove": "delete",
+            "hide": "delete",
+            "hidden": "delete",
+            "keep": "keep",
+            "full": "keep",
+            "persist": "keep",
+        }
+        return aliases.get(normalised, "keep")
     return value

@@ -847,6 +847,66 @@ def _platform_config_key(platform: "Platform") -> str:
     return "cli" if platform == Platform.LOCAL else platform.value
 
 
+def _normalise_tool_progress_final(value) -> str:
+    """Return canonical final handling for editable tool-progress bubbles."""
+    if value is True:
+        return "summary"
+    if value is False or value is None:
+        return "keep"
+    normalised = str(value).strip().lower()
+    aliases = {
+        "collapse": "summary",
+        "collapsed": "summary",
+        "compact": "summary",
+        "summarize": "summary",
+        "summarise": "summary",
+        "summary": "summary",
+        "delete": "delete",
+        "remove": "delete",
+        "hide": "delete",
+        "hidden": "delete",
+        "keep": "keep",
+        "full": "keep",
+        "persist": "keep",
+    }
+    return aliases.get(normalised, "keep")
+
+
+def _format_tool_progress_live_text(
+    progress_lines: list[str],
+    final_action: str = "keep",
+    *,
+    max_lines: int = 8,
+) -> str:
+    """Format the editable in-flight progress bubble.
+
+    When the final action will collapse/delete the bubble, keep the live view
+    bounded so mobile chat does not grow into a wall of permanent-looking rows.
+    """
+    lines = [str(line) for line in progress_lines if str(line).strip()]
+    if not lines:
+        return ""
+    action = _normalise_tool_progress_final(final_action)
+    if action == "keep" or len(lines) <= max_lines:
+        return "\n".join(lines)
+    hidden = len(lines) - max_lines
+    plural = "update" if hidden == 1 else "updates"
+    return "\n".join([
+        f"⏳ Working... ({len(lines)} updates)",
+        f"… {hidden} earlier {plural} collapsed",
+        *lines[-max_lines:],
+    ])
+
+
+def _build_tool_progress_summary(progress_lines: list[str]) -> str:
+    """Build the compact final replacement for a collapsed progress bubble."""
+    count = len([line for line in progress_lines if str(line).strip()])
+    if count <= 0:
+        return ""
+    plural = "update" if count == 1 else "updates"
+    return f"✅ Progress collapsed ({count} {plural})."
+
+
 def _load_gateway_config() -> dict:
     """Load and parse ~/.hermes/config.yaml, returning {} on any error.
 
@@ -13111,6 +13171,9 @@ class GatewayRunner:
             if _env_tp and not _tool_progress_configured
             else (_resolved_tp or _env_tp or "all")
         )
+        progress_final_action = _normalise_tool_progress_final(
+            resolve_display_setting(user_config, platform_key, "tool_progress_final", "keep")
+        )
         # Disable tool progress for webhooks - they don't support message editing,
         # so each progress line would be sent as a separate message.
         from gateway.config import Platform
@@ -13380,7 +13443,10 @@ class GatewayRunner:
 
                     if can_edit and progress_msg_id is not None:
                         # Try to edit the existing progress message
-                        full_text = "\n".join(progress_lines)
+                        full_text = _format_tool_progress_live_text(
+                            progress_lines,
+                            progress_final_action,
+                        )
                         result = await adapter.edit_message(
                             chat_id=source.chat_id,
                             message_id=progress_msg_id,
@@ -13412,7 +13478,10 @@ class GatewayRunner:
                     else:
                         if can_edit:
                             # First tool: send all accumulated text as new message
-                            full_text = "\n".join(progress_lines)
+                            full_text = _format_tool_progress_live_text(
+                                progress_lines,
+                                progress_final_action,
+                            )
                             result = await adapter.send(
                                 chat_id=source.chat_id,
                                 content=full_text,
@@ -13472,15 +13541,53 @@ class GatewayRunner:
                                 progress_lines.append(raw)
                         except Exception:
                             break
-                    # Final edit with all remaining tools (only if editing works)
+                    # Finalize the editable progress bubble.  By default we
+                    # leave the full progress log in place for backwards
+                    # compatibility.  Chat/mobile platforms can opt into a
+                    # compact summary or deletion via
+                    # display[.platforms.<name>].tool_progress_final.
                     if can_edit and progress_lines and progress_msg_id:
-                        full_text = "\n".join(progress_lines)
+                        final_action = _normalise_tool_progress_final(progress_final_action)
                         try:
-                            await adapter.edit_message(
-                                chat_id=source.chat_id,
-                                message_id=progress_msg_id,
-                                content=full_text,
-                            )
+                            if final_action == "delete":
+                                deleted = False
+                                try:
+                                    deleted = await adapter.delete_message(
+                                        chat_id=source.chat_id,
+                                        message_id=progress_msg_id,
+                                    )
+                                except Exception as _delete_err:
+                                    logger.debug(
+                                        "Progress message delete failed; falling back to summary edit: %s",
+                                        _delete_err,
+                                    )
+                                if deleted:
+                                    return
+                                summary = _build_tool_progress_summary(progress_lines)
+                                if summary:
+                                    await adapter.edit_message(
+                                        chat_id=source.chat_id,
+                                        message_id=progress_msg_id,
+                                        content=summary,
+                                    )
+                            elif final_action == "summary":
+                                summary = _build_tool_progress_summary(progress_lines)
+                                if summary:
+                                    await adapter.edit_message(
+                                        chat_id=source.chat_id,
+                                        message_id=progress_msg_id,
+                                        content=summary,
+                                    )
+                            else:
+                                full_text = _format_tool_progress_live_text(
+                                    progress_lines,
+                                    final_action,
+                                )
+                                await adapter.edit_message(
+                                    chat_id=source.chat_id,
+                                    message_id=progress_msg_id,
+                                    content=full_text,
+                                )
                         except Exception:
                             pass
                     return

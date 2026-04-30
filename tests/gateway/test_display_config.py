@@ -170,6 +170,36 @@ class TestYAMLNormalisation:
         config = {"display": {"platforms": {"slack": {"tool_progress": False}}}}
         assert resolve_display_setting(config, "slack", "tool_progress") == "off"
 
+    def test_tool_progress_final_aliases_normalised(self):
+        """Collapse/delete aliases normalise to canonical final actions."""
+        from gateway.display_config import resolve_display_setting
+
+        config = {
+            "display": {
+                "platforms": {
+                    "telegram": {"tool_progress_final": "collapse"},
+                    "slack": {"tool_progress_final": "hide"},
+                }
+            }
+        }
+        assert resolve_display_setting(config, "telegram", "tool_progress_final") == "summary"
+        assert resolve_display_setting(config, "slack", "tool_progress_final") == "delete"
+
+    def test_tool_progress_final_bools_normalised(self):
+        """YAML booleans for final progress handling are safe."""
+        from gateway.display_config import resolve_display_setting
+
+        assert resolve_display_setting(
+            {"display": {"tool_progress_final": True}},
+            "telegram",
+            "tool_progress_final",
+        ) == "summary"
+        assert resolve_display_setting(
+            {"display": {"tool_progress_final": False}},
+            "telegram",
+            "tool_progress_final",
+        ) == "keep"
+
 
 # ---------------------------------------------------------------------------
 # Built-in platform defaults (tier system)
