@@ -450,6 +450,93 @@ def build_skill_invocation_message(
     )
 
 
+def build_named_skill_invocation_message(
+    skill_identifier: str,
+    user_instruction: str = "",
+    task_id: str | None = None,
+    runtime_note: str = "",
+) -> Optional[str]:
+    """Build a skill invocation message from a user-provided skill name.
+
+    This backs the generic gateway command ``/skill <name> [instruction]``.
+    It accepts the same named identifiers that ``skill_view`` accepts and also
+    resolves Telegram-friendly slash/underscore forms such as
+    ``/verification_before_completion`` to the hyphenated skill command.
+    """
+    raw_identifier = (skill_identifier or "").strip()
+    if not raw_identifier:
+        return None
+
+    # First, honor dynamic skill slash-command forms. This catches:
+    #   skill-name, skill_name, /skill-name, /skill_name
+    # and resolves all of them through the same path as first-class /skill-name
+    # commands, preserving frontmatter names that differ from directory names.
+    slash_candidate = raw_identifier.lstrip("/")
+    if slash_candidate and "/" not in slash_candidate:
+        cmd_key = resolve_skill_command_key(slash_candidate)
+        if cmd_key:
+            skill_info = get_skill_commands().get(cmd_key) or {}
+            loaded = _load_skill_payload(
+                str(skill_info.get("skill_dir") or skill_info.get("name") or slash_candidate),
+                task_id=task_id,
+            )
+            if loaded:
+                loaded_skill, skill_dir, skill_name = loaded
+                activation_note = (
+                    f'[IMPORTANT: The user has invoked the "{skill_name}" skill via /skill, '
+                    "indicating they want you to follow its instructions. The full skill "
+                    "content is loaded below.]"
+                )
+                return _build_skill_message(
+                    loaded_skill,
+                    skill_dir,
+                    activation_note,
+                    user_instruction=user_instruction,
+                    runtime_note=runtime_note,
+                    session_id=task_id,
+                )
+            return None
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        candidate = (candidate or "").strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            candidates.append(candidate)
+
+    _add(raw_identifier)
+    # Telegram command/menu names use underscores where skill slugs normally
+    # use hyphens. Try the hyphenated form after the literal identifier.
+    if "/" not in raw_identifier:
+        _add(raw_identifier.replace("_", "-"))
+    if raw_identifier.startswith("/") and "/" not in slash_candidate:
+        _add(slash_candidate)
+        _add(slash_candidate.replace("_", "-"))
+
+    for candidate in candidates:
+        loaded = _load_skill_payload(candidate, task_id=task_id)
+        if not loaded:
+            continue
+        loaded_skill, skill_dir, skill_name = loaded
+        activation_note = (
+            f'[IMPORTANT: The user has invoked the "{skill_name}" skill via /skill, '
+            "indicating they want you to follow its instructions. The full skill "
+            "content is loaded below.]"
+        )
+        return _build_skill_message(
+            loaded_skill,
+            skill_dir,
+            activation_note,
+            user_instruction=user_instruction,
+            runtime_note=runtime_note,
+            session_id=task_id,
+        )
+
+    return None
+
+
 def build_preloaded_skills_prompt(
     skill_identifiers: list[str],
     task_id: str | None = None,

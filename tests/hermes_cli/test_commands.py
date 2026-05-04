@@ -188,6 +188,13 @@ class TestGatewayKnownCommands:
         assert "bg" in GATEWAY_KNOWN_COMMANDS
         assert "background" in GATEWAY_KNOWN_COMMANDS
 
+    def test_skill_command_in_gateway(self):
+        cmd = resolve_command("skill")
+        assert cmd is not None
+        assert cmd.gateway_only is True
+        assert cmd.args_hint == "<name> [instruction]"
+        assert "skill" in GATEWAY_KNOWN_COMMANDS
+
     def test_clear_available_in_gateway(self):
         assert "clear" in GATEWAY_KNOWN_COMMANDS
 
@@ -213,7 +220,7 @@ class TestGatewayHelpLines:
 
     def test_includes_alias_note_for_bg(self):
         lines = gateway_help_lines()
-        bg_line = [l for l in lines if "/background" in l]
+        bg_line = [line for line in lines if "/background" in line]
         assert len(bg_line) == 1
         assert "/bg" in bg_line[0]
 
@@ -221,6 +228,11 @@ class TestGatewayHelpLines:
         lines = gateway_help_lines()
         joined = "\n".join(lines)
         assert "`/clear`" in joined
+
+    def test_includes_generic_skill_invocation(self):
+        lines = gateway_help_lines()
+        joined = "\n".join(lines)
+        assert "`/skill <name> [instruction]`" in joined
 
 
 class TestTelegramBotCommands:
@@ -256,6 +268,11 @@ class TestTelegramBotCommands:
         assert "queue" not in names
         assert "steer" not in names
         assert "background" in GATEWAY_KNOWN_COMMANDS
+
+    def test_excludes_skill_command_with_required_args_from_bot_menu(self):
+        names = {name for name, _ in telegram_bot_commands()}
+        assert "skill" not in names
+        assert "skill" in GATEWAY_KNOWN_COMMANDS
 
 
 class TestSlackSubcommandMap:
@@ -978,7 +995,7 @@ class TestTelegramMenuCommands:
 
     def test_excludes_telegram_disabled_skills(self, tmp_path, monkeypatch):
         """Skills disabled for telegram should not appear in the menu."""
-        from unittest.mock import patch, MagicMock
+        from unittest.mock import patch
 
         # Set up a config with a telegram-specific disabled list
         config_file = tmp_path / "config.yaml"

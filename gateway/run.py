@@ -5731,6 +5731,46 @@ class GatewayRunner:
         if self._draining:
             return f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now."
 
+        if canonical == "skill":
+            raw_args = event.get_command_args().strip()
+            if not raw_args:
+                return (
+                    "Usage: `/skill <name> [instruction]`\n"
+                    "Examples:\n"
+                    "- `/skill brainstorming explore this idea`\n"
+                    "- `/skill using_git_worktrees make this repo change safely`\n"
+                    "- `/skill verification_before_completion check before saying done`"
+                )
+            parts = raw_args.split(maxsplit=1)
+            skill_identifier = parts[0].strip()
+            user_instruction = parts[1].strip() if len(parts) > 1 else ""
+            try:
+                from agent.skill_commands import build_named_skill_invocation_message
+
+                msg = build_named_skill_invocation_message(
+                    skill_identifier,
+                    user_instruction=user_instruction,
+                    task_id=_quick_key,
+                )
+            except Exception as exc:
+                logger.debug("/skill command failed to load %s: %s", skill_identifier, exc)
+                msg = None
+            if msg:
+                event.text = msg
+                command = None
+                canonical = None
+            else:
+                unavailable = _check_unavailable_skill(
+                    skill_identifier.lstrip("/").replace("_", "-")
+                )
+                if unavailable:
+                    return unavailable
+                return (
+                    f"Skill `{skill_identifier}` was not found. "
+                    "Use `/commands` to see available skill commands, or try "
+                    "`/skill brainstorming <instruction>`."
+                )
+
         # User-defined quick commands (bypass agent loop, no LLM call)
         if command:
             if isinstance(self.config, dict):

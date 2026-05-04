@@ -63,9 +63,14 @@ def _make_runner():
     runner.session_store.rewrite_transcript = MagicMock()
     runner.session_store.update_session = MagicMock()
     runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._busy_ack_ts = {}
+    runner._session_run_generation = {}
     runner._pending_messages = {}
     runner._pending_approvals = {}
     runner._session_db = None
+    runner._draining = False
+    runner._busy_input_mode = "interrupt"
     runner._reasoning_config = None
     runner._provider_routing = {}
     runner._fallback_model = None
@@ -130,6 +135,107 @@ async def test_unknown_slash_command_underscored_form_also_guarded(monkeypatch):
     assert "Unknown command" in result
     assert "/made_up_thing" in result
     runner._run_agent.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_generic_skill_command_rewrites_to_skill_invocation(monkeypatch):
+    """/skill <name> should load that named skill and send the expanded
+    skill invocation message to the agent instead of hitting the unknown guard.
+    """
+    import gateway.run as gateway_run
+    from agent import skill_commands
+
+    runner = _make_runner()
+    captured = {}
+    calls = {}
+
+    async def _capture(event, source, _quick_key, _run_generation):
+        captured["text"] = event.text
+        return "agent-result"
+
+    def _fake_build_named_skill_invocation_message(
+        skill_identifier,
+        user_instruction="",
+        task_id=None,
+        runtime_note="",
+    ):
+        calls["skill_identifier"] = skill_identifier
+        calls["user_instruction"] = user_instruction
+        calls["task_id"] = task_id
+        calls["runtime_note"] = runtime_note
+        return "EXPANDED SKILL PAYLOAD"
+
+    runner._handle_message_with_agent = _capture  # noqa: SLF001
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+    monkeypatch.setattr(
+        skill_commands,
+        "build_named_skill_invocation_message",
+        _fake_build_named_skill_invocation_message,
+        raising=False,
+    )
+
+    result = await runner._handle_message(
+        _make_event("/skill using_git_worktrees implement safely")
+    )
+
+    assert result == "agent-result"
+    assert captured["text"] == "EXPANDED SKILL PAYLOAD"
+    assert calls["skill_identifier"] == "using_git_worktrees"
+    assert calls["user_instruction"] == "implement safely"
+    assert calls["task_id"]
+
+
+@pytest.mark.asyncio
+async def test_generic_skill_command_without_name_returns_usage(monkeypatch):
+    """A bare /skill should return usage guidance and never reach the LLM."""
+    import gateway.run as gateway_run
+
+    runner = _make_runner()
+    runner._handle_message_with_agent = AsyncMock(
+        side_effect=AssertionError("bare /skill leaked through to the agent")
+    )
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+
+    result = await runner._handle_message(_make_event("/skill"))
+
+    assert result is not None
+    assert "Usage: `/skill <name> [instruction]`" in result
+    runner._handle_message_with_agent.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_generic_skill_command_missing_skill_returns_guidance(monkeypatch):
+    """If the named skill cannot be loaded, return actionable guidance instead
+    of forwarding the failed slash command to the model.
+    """
+    import gateway.run as gateway_run
+    from agent import skill_commands
+
+    runner = _make_runner()
+    runner._handle_message_with_agent = AsyncMock(
+        side_effect=AssertionError("missing /skill target leaked through to the agent")
+    )
+
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+    monkeypatch.setattr(
+        skill_commands,
+        "build_named_skill_invocation_message",
+        lambda *args, **kwargs: None,
+        raising=False,
+    )
+
+    result = await runner._handle_message(_make_event("/skill not-a-real-skill do it"))
+
+    assert result is not None
+    assert "Skill `not-a-real-skill` was not found" in result
+    assert "`/commands`" in result
+    runner._handle_message_with_agent.assert_not_called()
 
 
 @pytest.mark.asyncio

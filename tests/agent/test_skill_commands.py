@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import tools.skills_tool as skills_tool_module
 from agent.skill_commands import (
+    build_named_skill_invocation_message,
     build_preloaded_skills_prompt,
     build_skill_invocation_message,
     resolve_skill_command_key,
@@ -397,6 +399,53 @@ class TestResolveSkillCommandKey:
             assert resolve_skill_command_key("foo-bar") == "/foo-bar"
             # Underscore form also works (Telegram round-trip)
             assert resolve_skill_command_key("foo_bar") == "/foo-bar"
+
+
+class TestBuildNamedSkillInvocationMessage:
+    def test_loads_named_skill_directly(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "test-skill")
+            scan_skill_commands()
+            msg = build_named_skill_invocation_message(
+                "test-skill", "do named stuff", task_id="sess-123"
+            )
+
+        assert msg is not None
+        assert "test-skill" in msg
+        assert "do named stuff" in msg
+        assert "via /skill" in msg
+
+    def test_underscore_identifier_resolves_to_hyphenated_skill(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "using-git-worktrees")
+            scan_skill_commands()
+            msg = build_named_skill_invocation_message(
+                "using_git_worktrees", "make a branch"
+            )
+
+        assert msg is not None
+        assert "using-git-worktrees" in msg
+        assert "make a branch" in msg
+
+    def test_slash_identifier_resolves_to_skill_command(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "verification-before-completion")
+            scan_skill_commands()
+            msg = build_named_skill_invocation_message(
+                "/verification_before_completion", "check it"
+            )
+
+        assert msg is not None
+        assert "verification-before-completion" in msg
+        assert "check it" in msg
+
+    def test_returns_none_for_unknown_named_skill(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "known-skill")
+            scan_skill_commands()
+            msg = build_named_skill_invocation_message("missing_skill")
+
+        assert msg is None
 
 
 class TestBuildPreloadedSkillsPrompt:
