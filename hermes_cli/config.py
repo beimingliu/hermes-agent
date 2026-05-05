@@ -1203,6 +1203,12 @@ DEFAULT_CONFIG = {
     # User-defined quick commands that bypass the agent loop (type: exec only)
     "quick_commands": {},
 
+    # Optional gateway profile-route guard for multi-person/family setups.
+    # Disabled by default.  When enabled, incoming gateway messages must map
+    # to the currently running Hermes profile before session/agent state is
+    # created.
+    "family_agent_routes": {},
+
     # Shell-script hooks — declarative bridge that invokes shell scripts
     # on plugin-hook events (pre_tool_call, post_tool_call, pre_llm_call,
     # subagent_stop, etc.).  Each entry maps an event name to a list of

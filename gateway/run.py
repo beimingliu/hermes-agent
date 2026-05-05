@@ -1310,6 +1310,18 @@ class GatewayRunner:
         # Track background tasks to prevent garbage collection mid-execution
         self._background_tasks: set = set()
 
+    def _configure_adapter_profile_routes(self, adapter: BasePlatformAdapter) -> None:
+        """Attach opt-in profile route guards to an adapter."""
+        setter = getattr(adapter, "set_profile_routes", None)
+        if not callable(setter):
+            return
+        try:
+            from hermes_cli.profiles import get_active_profile_name
+
+            current_profile = get_active_profile_name()
+        except Exception:
+            current_profile = "default"
+        setter(getattr(self.config, "profile_routes", {}) or {}, current_profile)
 
     def _warn_if_docker_media_delivery_is_risky(self) -> None:
         """Warn when Docker-backed gateways lack an explicit export mount.
@@ -3195,6 +3207,7 @@ class GatewayRunner:
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+            self._configure_adapter_profile_routes(adapter)
             
             # Try to connect
             logger.info("Connecting to %s...", platform.value)
@@ -4116,6 +4129,7 @@ class GatewayRunner:
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+                    self._configure_adapter_profile_routes(adapter)
 
                     success = await self._connect_adapter_with_timeout(adapter, platform)
                     if success:

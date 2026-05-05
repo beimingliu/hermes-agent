@@ -434,6 +434,10 @@ class GatewayConfig:
     # Unauthorized DM policy
     unauthorized_dm_behavior: str = "pair"  # "pair" or "ignore"
 
+    # Optional profile route guard for multi-person gateway deployments.
+    # Empty means disabled and preserves existing gateway behavior.
+    profile_routes: Dict[str, Any] = field(default_factory=dict)
+
     # Streaming configuration
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
 
@@ -535,6 +539,7 @@ class GatewayConfig:
             "group_sessions_per_user": self.group_sessions_per_user,
             "thread_sessions_per_user": self.thread_sessions_per_user,
             "unauthorized_dm_behavior": self.unauthorized_dm_behavior,
+            "profile_routes": self.profile_routes,
             "streaming": self.streaming.to_dict(),
             "session_store_max_age_days": self.session_store_max_age_days,
         }
@@ -604,6 +609,7 @@ class GatewayConfig:
             group_sessions_per_user=_coerce_bool(group_sessions_per_user, True),
             thread_sessions_per_user=_coerce_bool(thread_sessions_per_user, False),
             unauthorized_dm_behavior=unauthorized_dm_behavior,
+            profile_routes=data.get("profile_routes") if isinstance(data.get("profile_routes"), dict) else {},
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,
         )
@@ -708,6 +714,17 @@ def load_gateway_config() -> GatewayConfig:
                     yaml_cfg.get("unauthorized_dm_behavior"),
                     "pair",
                 )
+
+            profile_routes = yaml_cfg.get("family_agent_routes", yaml_cfg.get("profile_routes"))
+            if profile_routes is not None:
+                if isinstance(profile_routes, dict):
+                    gw_data["profile_routes"] = profile_routes
+                else:
+                    logger.warning(
+                        "Ignoring invalid family_agent_routes/profile_routes in config.yaml "
+                        "(expected mapping, got %s)",
+                        type(profile_routes).__name__,
+                    )
 
             # Merge platforms section from config.yaml into gw_data so that
             # nested keys like platforms.webhook.extra.routes are loaded.

@@ -1246,6 +1246,8 @@ class BasePlatformAdapter(ABC):
         self._post_delivery_callbacks: Dict[str, Any] = {}
         self._expected_cancelled_tasks: set[asyncio.Task] = set()
         self._busy_session_handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]] = None
+        self._profile_routes: Dict[str, Any] = {}
+        self._profile_route_current_profile: str = "default"
         # Auto-TTS on voice input: ``_auto_tts_default`` is the global default
         # (``voice.auto_tts`` in config.yaml, pushed by GatewayRunner on connect).
         # Per-chat overrides live in two sets populated from ``_voice_mode``:
@@ -1410,6 +1412,11 @@ class BasePlatformAdapter(ABC):
     def set_busy_session_handler(self, handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]]) -> None:
         """Set an optional handler for messages arriving during active sessions."""
         self._busy_session_handler = handler
+
+    def set_profile_routes(self, routes: Optional[Dict[str, Any]], current_profile: str = "default") -> None:
+        """Set optional profile-route guards for this adapter."""
+        self._profile_routes = routes or {}
+        self._profile_route_current_profile = current_profile or "default"
     
     def set_session_store(self, session_store: Any) -> None:
         """
@@ -2625,6 +2632,43 @@ class BasePlatformAdapter(ABC):
             return
 
         coerce_plaintext_gateway_command(event)
+
+        if not event.internal and event.source and self._profile_routes:
+            try:
+                from gateway.profile_routes import (
+                    enforce_current_profile,
+                    resolve_profile_route,
+                )
+
+                decision = enforce_current_profile(
+                    resolve_profile_route(self._profile_routes, event.source),
+                    current_profile=self._profile_route_current_profile,
+                )
+            except Exception as route_err:
+                logger.error(
+                    "[%s] Profile route guard failed closed: %s",
+                    self.name,
+                    route_err,
+                    exc_info=True,
+                )
+                decision = None
+
+            if decision is None or (
+                getattr(decision, "enabled", False)
+                and not getattr(decision, "allowed", False)
+            ):
+                message = (
+                    getattr(decision, "message", None)
+                    or "This Hermes gateway could not verify the profile route for this message."
+                )
+                metadata = {"thread_id": event.source.thread_id} if event.source.thread_id else None
+                await self._send_with_retry(
+                    chat_id=event.source.chat_id,
+                    content=message,
+                    reply_to=event.message_id,
+                    metadata=metadata,
+                )
+                return
         
         session_key = build_session_key(
             event.source,
