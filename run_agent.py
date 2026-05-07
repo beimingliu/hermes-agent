@@ -3434,6 +3434,16 @@ class AIAgent:
     # Background memory/skill review
     # ------------------------------------------------------------------
 
+    _SCOPED_MEMORY_REVIEW_GUIDANCE = (
+        "\n\nTelegram scoped memory: if this conversation came from Telegram "
+        "and a durable fact, preference, or guideline applies only to the "
+        "current group/chat/forum topic, save it with the `scoped_memory` tool "
+        "using scope='auto'. Use scope='user' for Telegram-specific sender "
+        "preferences. Do not treat Telegram DM topics as scoped topics; DMs "
+        "resolve to user scope. Keep global user preferences in the regular "
+        "memory tool target='user'."
+    )
+
     _MEMORY_REVIEW_PROMPT = (
         "Review the conversation above and consider saving to memory if appropriate.\n\n"
         "Focus on:\n"
@@ -3443,6 +3453,7 @@ class AIAgent:
         "style, or ways they want you to operate?\n\n"
         "If something stands out, save it using the memory tool. "
         "If nothing is worth saving, just say 'Nothing to save.' and stop."
+        + _SCOPED_MEMORY_REVIEW_GUIDANCE
     )
 
     _SKILL_REVIEW_PROMPT = (
@@ -3575,6 +3586,7 @@ class AIAgent:
         "Act on whichever of the two dimensions has real signal. If "
         "genuinely nothing stands out on either, say 'Nothing to save.' "
         "and stop — but don't reach for that conclusion as a default."
+        + _SCOPED_MEMORY_REVIEW_GUIDANCE
     )
 
     @staticmethod
@@ -3630,13 +3642,28 @@ class AIAgent:
             elif "updated" in message.lower():
                 actions.append(message)
             elif "added" in message.lower() or (target and "add" in message.lower()):
-                label = "Memory" if target == "memory" else "User profile" if target == "user" else target
+                label = (
+                    "Memory" if target == "memory"
+                    else "User profile" if target == "user"
+                    else "Scoped memory" if target == "scoped_memory"
+                    else target
+                )
                 actions.append(f"{label} updated")
             elif "Entry added" in message:
-                label = "Memory" if target == "memory" else "User profile" if target == "user" else target
+                label = (
+                    "Memory" if target == "memory"
+                    else "User profile" if target == "user"
+                    else "Scoped memory" if target == "scoped_memory"
+                    else target
+                )
                 actions.append(f"{label} updated")
             elif "removed" in message.lower() or "replaced" in message.lower():
-                label = "Memory" if target == "memory" else "User profile" if target == "user" else target
+                label = (
+                    "Memory" if target == "memory"
+                    else "User profile" if target == "user"
+                    else "Scoped memory" if target == "scoped_memory"
+                    else target
+                )
                 actions.append(f"{label} updated")
         return actions
 
@@ -3663,6 +3690,24 @@ class AIAgent:
         else:
             prompt = self._SKILL_REVIEW_PROMPT
 
+        session_env: Dict[str, str] = {}
+        try:
+            from gateway.session_context import get_session_env
+            for _name in (
+                "HERMES_SESSION_PLATFORM",
+                "HERMES_SESSION_CHAT_ID",
+                "HERMES_SESSION_CHAT_NAME",
+                "HERMES_SESSION_CHAT_TYPE",
+                "HERMES_SESSION_CHAT_TOPIC",
+                "HERMES_SESSION_THREAD_ID",
+                "HERMES_SESSION_USER_ID",
+                "HERMES_SESSION_USER_NAME",
+                "HERMES_SESSION_KEY",
+            ):
+                session_env[_name] = get_session_env(_name, "")
+        except Exception:
+            session_env = {}
+
         def _run_review():
             import contextlib
             # Install a non-interactive approval callback on this worker
@@ -3680,6 +3725,23 @@ class AIAgent:
                 _set_approval_callback(_bg_review_auto_deny)
             except Exception:
                 pass
+            _session_env_tokens = []
+            if session_env:
+                try:
+                    from gateway.session_context import set_session_vars
+                    _session_env_tokens = set_session_vars(
+                        platform=session_env.get("HERMES_SESSION_PLATFORM", ""),
+                        chat_id=session_env.get("HERMES_SESSION_CHAT_ID", ""),
+                        chat_name=session_env.get("HERMES_SESSION_CHAT_NAME", ""),
+                        chat_type=session_env.get("HERMES_SESSION_CHAT_TYPE", ""),
+                        chat_topic=session_env.get("HERMES_SESSION_CHAT_TOPIC", ""),
+                        thread_id=session_env.get("HERMES_SESSION_THREAD_ID", ""),
+                        user_id=session_env.get("HERMES_SESSION_USER_ID", ""),
+                        user_name=session_env.get("HERMES_SESSION_USER_NAME", ""),
+                        session_key=session_env.get("HERMES_SESSION_KEY", ""),
+                    )
+                except Exception:
+                    _session_env_tokens = []
             review_agent = None
             try:
                 with open(os.devnull, "w") as _devnull, \
@@ -3780,6 +3842,12 @@ class AIAgent:
                     _set_approval_callback(None)
                 except Exception:
                     pass
+                if _session_env_tokens:
+                    try:
+                        from gateway.session_context import clear_session_vars
+                        clear_session_vars(_session_env_tokens)
+                    except Exception:
+                        pass
 
         t = threading.Thread(target=_run_review, daemon=True, name="bg-review")
         t.start()
@@ -11149,6 +11217,14 @@ class AIAgent:
             except Exception:
                 pass
 
+        _scoped_prefetch_cache = ""
+        try:
+            from agent.scoped_memory_recall import build_telegram_scoped_memory_context
+            _query = original_user_message if isinstance(original_user_message, str) else ""
+            _scoped_prefetch_cache = build_telegram_scoped_memory_context(_query) or ""
+        except Exception:
+            pass
+
         while (api_call_count < self.max_iterations and self.iteration_budget.remaining > 0) or self._budget_grace_call:
             # Reset per-turn checkpoint dedup so each iteration can take one snapshot
             self._checkpoint_mgr.new_turn()
@@ -11304,6 +11380,10 @@ class AIAgent:
                 # never mutated, so nothing leaks into session persistence.
                 if idx == current_turn_user_idx and msg.get("role") == "user":
                     _injections = []
+                    if _scoped_prefetch_cache:
+                        _fenced = build_memory_context_block(_scoped_prefetch_cache)
+                        if _fenced:
+                            _injections.append(_fenced)
                     if _ext_prefetch_cache:
                         _fenced = build_memory_context_block(_ext_prefetch_cache)
                         if _fenced:

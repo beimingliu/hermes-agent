@@ -5,7 +5,6 @@ inherited the full default toolset, allowing it to perform non-skill side
 effects (terminal, send_message, delegate_task, etc.).
 """
 
-import threading
 from unittest.mock import patch
 
 
@@ -71,6 +70,7 @@ def test_background_review_agent_tools_are_limited():
     expected_tools = set(resolve_multiple_toolsets(["memory", "skills"]))
 
     assert "memory" in expected_tools
+    assert "scoped_memory" in expected_tools
     assert "skill_manage" in expected_tools
     assert "skill_view" in expected_tools
     assert "skills_list" in expected_tools

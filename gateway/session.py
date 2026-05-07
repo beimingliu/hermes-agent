@@ -315,7 +315,21 @@ def build_session_context_prompt(
         lines.append(f"**User ID:** {uid}")
 
     # Platform-specific behavioral notes
-    if context.source.platform == Platform.SLACK:
+    if context.source.platform == Platform.TELEGRAM:
+        lines.append("")
+        lines.append(
+            "**Telegram scoped context:** When available, use the `scoped_memory` "
+            "tool for durable memories that apply only to this Telegram chat, "
+            "group, or forum topic. Telegram DM topics are not memory scopes; "
+            "DM-scoped facts should be user-scoped."
+        )
+        if context.source.chat_type == "group" and context.source.thread_id:
+            topic_label = context.source.chat_topic or "current topic"
+            lines.append(
+                f"Current Telegram topic/thread: {topic_label}. "
+                "Topic-scoped memory is shared with future turns in this topic."
+            )
+    elif context.source.platform == Platform.SLACK:
         lines.append("")
         lines.append(
             "**Platform notes:** You are running inside Slack. "
