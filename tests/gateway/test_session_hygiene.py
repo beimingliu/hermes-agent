@@ -3,15 +3,15 @@
 Verifies that the gateway detects pathologically large transcripts and
 triggers auto-compression before running the agent.  (#628)
 
-The hygiene system uses the SAME compression config as the agent:
-  compression.threshold × model context length
-so CLI and messaging platforms behave identically.
+Idle hygiene uses the same compression.threshold as the agent so it can
+pre-empt run_agent.py preflight; pre-message hygiene keeps a higher safety-net
+threshold for last-minute API-failure prevention.
 """
 
 import importlib
 import sys
 import types
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
@@ -296,6 +296,245 @@ class TestTokenEstimation:
         # Should be well above the 170K threshold for a 200k model
         threshold = int(200_000 * 0.85)
         assert tokens > threshold
+
+
+@pytest.mark.asyncio
+async def test_idle_session_hygiene_uses_stored_origin(monkeypatch):
+    """The background scan has no MessageEvent, so it must route from entry.origin."""
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="-1001",
+        chat_type="group",
+        thread_id="17585",
+        user_id="12345",
+    )
+    session_key = "agent:main:telegram:group:-1001:17585"
+    session_entry = SessionEntry(
+        session_key=session_key,
+        session_id="sess-1",
+        created_at=datetime.now() - timedelta(minutes=10),
+        updated_at=datetime.now() - timedelta(minutes=10),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="group",
+    )
+
+    runner = object.__new__(GatewayRunner)
+    runner.session_store = SimpleNamespace(
+        _entries={session_key: session_entry},
+        _ensure_loaded=MagicMock(),
+        _is_session_expired=MagicMock(return_value=False),
+    )
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._idle_compression_attempt_ts = {}
+    runner._idle_compression_events = {}
+
+    from tools.process_registry import process_registry
+
+    monkeypatch.setattr(
+        process_registry,
+        "has_active_for_session",
+        lambda _session_key: False,
+    )
+
+    seen = {}
+
+    async def fake_hygiene(**kwargs):
+        seen.update(kwargs)
+        return ([{"role": "assistant", "content": "compressed"}], True)
+
+    runner._maybe_compress_session_hygiene = fake_hygiene
+
+    count = await runner._run_idle_session_hygiene(
+        idle_seconds=60,
+        cooldown_seconds=1800,
+        max_sessions=5,
+    )
+
+    assert count == 1
+    assert seen["session_key"] == session_key
+    assert seen["session_entry"] is session_entry
+    assert seen["source"] is source
+    assert seen["history"] is None
+    assert seen["reason"] == "idle"
+    assert seen["notify_user"] is False
+    assert seen["respect_active_guards"] is True
+    assert session_key not in runner._idle_compression_events
+    assert session_key in runner._idle_compression_attempt_ts
+
+
+@pytest.mark.asyncio
+async def test_idle_session_hygiene_skips_running_sessions():
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="private",
+        user_id="12345",
+    )
+    session_key = "agent:main:telegram:private:12345"
+    session_entry = SessionEntry(
+        session_key=session_key,
+        session_id="sess-1",
+        created_at=datetime.now() - timedelta(minutes=10),
+        updated_at=datetime.now() - timedelta(minutes=10),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="private",
+    )
+
+    runner = object.__new__(GatewayRunner)
+    runner.session_store = SimpleNamespace(
+        _entries={session_key: session_entry},
+        _ensure_loaded=MagicMock(),
+        _is_session_expired=MagicMock(return_value=False),
+    )
+    runner._running_agents = {session_key: object()}
+    runner._running_agents_ts = {}
+    runner._idle_compression_attempt_ts = {}
+    runner._idle_compression_events = {}
+    runner._maybe_compress_session_hygiene = AsyncMock(
+        side_effect=AssertionError("running sessions must be skipped")
+    )
+
+    count = await runner._run_idle_session_hygiene(
+        idle_seconds=60,
+        cooldown_seconds=1800,
+        max_sessions=5,
+    )
+
+    assert count == 0
+    runner._maybe_compress_session_hygiene.assert_not_called()
+    assert runner._idle_compression_attempt_ts == {}
+
+
+@pytest.mark.asyncio
+async def test_idle_session_hygiene_compresses_without_user_notice(monkeypatch, tmp_path):
+    """Idle compression rewrites the live session silently and releases its guard."""
+    import threading
+
+    fake_dotenv = types.ModuleType("dotenv")
+    fake_dotenv.load_dotenv = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+
+    class FakeIdleCompressAgent:
+        last_instance = None
+
+        def __init__(self, **kwargs):
+            self.model = kwargs.get("model")
+            self.session_id = kwargs.get("session_id", "fake-session")
+            self._print_fn = None
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock()
+            self.context_compressor = SimpleNamespace(
+                _last_summary_fallback_used=True,
+                _last_summary_dropped_count=7,
+                _last_summary_error="summary model unavailable",
+            )
+            type(self).last_instance = self
+
+        def _compress_context(self, messages, *_args, **_kwargs):
+            self.session_id = f"{self.session_id}_compressed"
+            return ([{"role": "assistant", "content": "compressed idle"}], None)
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = FakeIdleCompressAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="-1001",
+        chat_type="group",
+        thread_id="17585",
+        user_id="12345",
+    )
+    session_key = "agent:main:telegram:group:-1001:17585"
+    session_entry = SessionEntry(
+        session_key=session_key,
+        session_id="sess-1",
+        created_at=datetime.now() - timedelta(minutes=10),
+        updated_at=datetime.now() - timedelta(minutes=10),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="group",
+    )
+    session_entry.last_prompt_tokens = 60
+
+    adapter = HygieneCaptureAdapter()
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="fake-token")}
+    )
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner.session_store = MagicMock()
+    runner.session_store.load_transcript.return_value = _make_history(6, content_size=400)
+    runner.session_store.rewrite_transcript = MagicMock()
+    runner.session_store._save = MagicMock()
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._busy_ack_ts = {}
+    runner._agent_cache = {session_key: (object(), "old-signature")}
+    runner._agent_cache_lock = threading.Lock()
+
+    from tools.process_registry import process_registry
+
+    monkeypatch.setattr(
+        process_registry,
+        "has_active_for_session",
+        lambda _session_key: False,
+    )
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(
+        gateway_run,
+        "_load_gateway_config",
+        lambda: {
+            "model": {"default": "test-model"},
+            "compression": {
+                "enabled": True,
+                "threshold": 0.60,
+                "hygiene_hard_message_limit": 400,
+            },
+        },
+    )
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100,
+    )
+
+    history, compressed = await runner._maybe_compress_session_hygiene(
+        session_key=session_key,
+        session_entry=session_entry,
+        source=source,
+        history=None,
+        reason="idle",
+        notify_user=False,
+        respect_active_guards=True,
+    )
+
+    assert compressed is True
+    assert history == [{"role": "assistant", "content": "compressed idle"}]
+    assert session_entry.session_id == "sess-1_compressed"
+    assert session_entry.last_prompt_tokens == 0
+    runner.session_store._save.assert_called_once()
+    runner.session_store.rewrite_transcript.assert_called_once_with(
+        "sess-1_compressed",
+        [{"role": "assistant", "content": "compressed idle"}],
+    )
+    assert adapter.sent == []
+    assert session_key not in runner._agent_cache
+    assert session_key not in runner._running_agents
+    assert session_key not in runner._running_agents_ts
+    FakeIdleCompressAgent.last_instance.close.assert_called_once()
 
 
 @pytest.mark.asyncio

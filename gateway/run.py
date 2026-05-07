@@ -1193,7 +1193,8 @@ class GatewayRunner:
         # cannot grow unbounded over a long-running gateway lifetime.
         self._session_sources: "OrderedDict[str, SessionSource]" = OrderedDict()
         self._session_sources_max = 512
-
+        self._idle_compression_attempt_ts: Dict[str, float] = {}
+        self._idle_compression_events: Dict[str, asyncio.Event] = {}
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
         # system prompt (including memory) every turn — breaking prefix cache
@@ -3426,6 +3427,93 @@ class GatewayRunner:
         
         return True
 
+    async def _run_idle_session_hygiene(
+        self,
+        *,
+        idle_seconds: float = 300.0,
+        cooldown_seconds: float = 1800.0,
+        max_sessions: int = 2,
+    ) -> int:
+        """Compress oversized gateway transcripts while their sessions are idle."""
+        self.session_store._ensure_loaded()
+        attempts = getattr(self, "_idle_compression_attempt_ts", None)
+        if attempts is None:
+            attempts = {}
+            self._idle_compression_attempt_ts = attempts
+        events = getattr(self, "_idle_compression_events", None)
+        if events is None:
+            events = {}
+            self._idle_compression_events = events
+
+        now_ts = time.time()
+        compressed_count = 0
+        for session_key, session_entry in list(self.session_store._entries.items()):
+            if compressed_count >= max_sessions:
+                break
+            if getattr(session_entry, "suspended", False):
+                continue
+            if getattr(session_entry, "resume_pending", False):
+                continue
+            if getattr(session_entry, "expiry_finalized", False):
+                continue
+            if session_key in getattr(self, "_running_agents", {}):
+                continue
+            if session_key in events:
+                continue
+
+            last_attempt = float(attempts.get(session_key, 0.0) or 0.0)
+            if last_attempt and now_ts - last_attempt < cooldown_seconds:
+                continue
+
+            updated_at = getattr(session_entry, "updated_at", None)
+            if updated_at is None:
+                continue
+            try:
+                idle_age = (datetime.now() - updated_at).total_seconds()
+            except Exception:
+                continue
+            if idle_age < idle_seconds:
+                continue
+
+            try:
+                if self.session_store._is_session_expired(session_entry):
+                    continue
+            except Exception:
+                continue
+
+            try:
+                from tools.process_registry import process_registry
+
+                if process_registry.has_active_for_session(session_key):
+                    continue
+            except Exception:
+                pass
+
+            source = getattr(session_entry, "origin", None)
+            if source is None:
+                continue
+
+            idle_done = asyncio.Event()
+            events[session_key] = idle_done
+            attempts[session_key] = time.time()
+            try:
+                _, compressed = await self._maybe_compress_session_hygiene(
+                    session_key=session_key,
+                    session_entry=session_entry,
+                    source=source,
+                    history=None,
+                    reason="idle",
+                    notify_user=False,
+                    respect_active_guards=True,
+                )
+                if compressed:
+                    compressed_count += 1
+            finally:
+                events.pop(session_key, None)
+                idle_done.set()
+
+        return compressed_count
+
     async def _session_expiry_watcher(self, interval: int = 300):
         """Background task that finalizes expired sessions.
 
@@ -3542,6 +3630,18 @@ class GatewayRunner:
                         logger.info(
                             "Session expiry done: %d finalized", _done,
                         )
+
+                # Pre-compress oversized idle transcripts so the next user
+                # turn does not pay the full compression cost on arrival.
+                try:
+                    _idle_compressed = await self._run_idle_session_hygiene()
+                    if _idle_compressed:
+                        logger.info(
+                            "Idle session hygiene: compressed %d session(s)",
+                            _idle_compressed,
+                        )
+                except Exception as _e:
+                    logger.debug("Idle session hygiene failed: %s", _e)
 
                 # Sweep agents that have been idle beyond the TTL regardless
                 # of session reset policy.  This catches sessions with very
@@ -5058,6 +5158,17 @@ class GatewayRunner:
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+        _idle_compression_event = getattr(
+            self, "_idle_compression_events", {}
+        ).get(_quick_key)
+        if _idle_compression_event is not None:
+            try:
+                await asyncio.wait_for(_idle_compression_event.wait(), timeout=300.0)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out waiting for idle compression to finish for %s",
+                    _quick_key,
+                )
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
             raw = (event.text or "").strip()
@@ -6221,6 +6332,372 @@ class GatewayRunner:
                 pass
         return source
 
+    async def _maybe_compress_session_hygiene(
+        self,
+        *,
+        session_key: str,
+        session_entry: Any,
+        source: SessionSource,
+        history: Optional[List[Dict[str, Any]]] = None,
+        reason: str = "pre_message",
+        notify_user: bool = True,
+        respect_active_guards: bool = False,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """Auto-compress pathologically large gateway transcripts."""
+        history = (
+            history
+            if history is not None
+            else self.session_store.load_transcript(session_entry.session_id)
+        )
+        if not history or len(history) < 4:
+            return history or [], False
+
+        claimed_running = False
+        if respect_active_guards:
+            if session_key in getattr(self, "_running_agents", {}):
+                return history, False
+            try:
+                from tools.process_registry import process_registry
+
+                if process_registry.has_active_for_session(session_key):
+                    return history, False
+            except Exception:
+                pass
+            self._running_agents[session_key] = _AGENT_PENDING_SENTINEL
+            self._running_agents_ts[session_key] = time.time()
+            claimed_running = True
+
+        try:
+            from agent.model_metadata import (
+                estimate_messages_tokens_rough,
+                get_model_context_length,
+            )
+
+            # Read model + compression config from config.yaml.
+            # NOTE: user-path hygiene is intentionally HIGHER than the
+            # agent's own compressor (0.85 vs default 0.50). It is a
+            # last-minute safety net to prevent API failures. Idle hygiene
+            # uses compression.threshold so the expensive work can happen
+            # during the user's quiet window before run_agent.py preflight.
+            _hyg_model = "anthropic/claude-sonnet-4.6"
+            _hyg_threshold_pct = 0.85
+            _hyg_idle_threshold_pct = 0.50
+            _hyg_compression_enabled = True
+            _hyg_hard_msg_limit = 400
+            _hyg_config_context_length = None
+            _hyg_provider = None
+            _hyg_base_url = None
+            _hyg_api_key = None
+            _hyg_data = {}
+            try:
+                _hyg_data = _load_gateway_config()
+                if _hyg_data:
+                    # Resolve model name (same logic as run_sync)
+                    _model_cfg = _hyg_data.get("model", {})
+                    if isinstance(_model_cfg, str):
+                        _hyg_model = _model_cfg
+                    elif isinstance(_model_cfg, dict):
+                        _hyg_model = _model_cfg.get("default") or _model_cfg.get("model") or _hyg_model
+                        # Read explicit context_length override from model config
+                        # (same as run_agent.py lines 995-1005)
+                        _raw_ctx = _model_cfg.get("context_length")
+                        if _raw_ctx is not None:
+                            try:
+                                _hyg_config_context_length = int(_raw_ctx)
+                            except (TypeError, ValueError):
+                                pass
+                        # Read provider for accurate context detection
+                        _hyg_provider = _model_cfg.get("provider") or None
+                        _hyg_base_url = _model_cfg.get("base_url") or None
+
+                    # Read compression settings. User-triggered hygiene keeps
+                    # its own high threshold; idle hygiene mirrors the agent's
+                    # compression.threshold so it can pre-empt preflight.
+                    _comp_cfg = _hyg_data.get("compression", {})
+                    if isinstance(_comp_cfg, dict):
+                        _hyg_compression_enabled = str(
+                            _comp_cfg.get("enabled", True)
+                        ).lower() in ("true", "1", "yes")
+                        _raw_idle_threshold = _comp_cfg.get("threshold")
+                        if _raw_idle_threshold is not None:
+                            try:
+                                _parsed_threshold = float(_raw_idle_threshold)
+                                if _parsed_threshold > 0:
+                                    _hyg_idle_threshold_pct = _parsed_threshold
+                            except (TypeError, ValueError):
+                                pass
+                        _raw_hard_limit = _comp_cfg.get("hygiene_hard_message_limit")
+                        if _raw_hard_limit is not None:
+                            try:
+                                _parsed = int(_raw_hard_limit)
+                                if _parsed > 0:
+                                    _hyg_hard_msg_limit = _parsed
+                            except (TypeError, ValueError):
+                                pass
+
+                try:
+                    _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
+                        source=source,
+                        session_key=session_key,
+                        user_config=_hyg_data if isinstance(_hyg_data, dict) else None,
+                    )
+                    _hyg_provider = _hyg_runtime.get("provider") or _hyg_provider
+                    _hyg_base_url = _hyg_runtime.get("base_url") or _hyg_base_url
+                    _hyg_api_key = _hyg_runtime.get("api_key") or _hyg_api_key
+                except Exception:
+                    pass
+
+                # Check custom_providers per-model context_length
+                # (same fallback as run_agent.py lines 1171-1189).
+                # Must run after runtime resolution so _hyg_base_url is set.
+                if _hyg_config_context_length is None and _hyg_base_url:
+                    try:
+                        try:
+                            from hermes_cli.config import get_compatible_custom_providers as _gw_gcp
+                            _hyg_custom_providers = _gw_gcp(_hyg_data)
+                        except Exception:
+                            _hyg_custom_providers = _hyg_data.get("custom_providers")
+                            if not isinstance(_hyg_custom_providers, list):
+                                _hyg_custom_providers = []
+                        for _cp in _hyg_custom_providers:
+                            if not isinstance(_cp, dict):
+                                continue
+                            _cp_url = (_cp.get("base_url") or "").rstrip("/")
+                            if _cp_url and _cp_url == _hyg_base_url.rstrip("/"):
+                                _cp_models = _cp.get("models", {})
+                                if isinstance(_cp_models, dict):
+                                    _cp_model_cfg = _cp_models.get(_hyg_model, {})
+                                    if isinstance(_cp_model_cfg, dict):
+                                        _cp_ctx = _cp_model_cfg.get("context_length")
+                                        if _cp_ctx is not None:
+                                            _hyg_config_context_length = int(_cp_ctx)
+                                break
+                    except (TypeError, ValueError):
+                        pass
+            except Exception:
+                pass
+
+            if not _hyg_compression_enabled:
+                return history, False
+
+            if reason == "idle":
+                _hyg_threshold_pct = _hyg_idle_threshold_pct
+
+            _hyg_context_length = get_model_context_length(
+                _hyg_model,
+                base_url=_hyg_base_url or "",
+                api_key=_hyg_api_key or "",
+                config_context_length=_hyg_config_context_length,
+                provider=_hyg_provider or "",
+            )
+            _compress_token_threshold = int(
+                _hyg_context_length * _hyg_threshold_pct
+            )
+            _warn_token_threshold = int(_hyg_context_length * 0.95)
+
+            _msg_count = len(history)
+
+            # Prefer actual API-reported tokens from the last turn
+            # (stored in session entry) over the rough char-based estimate.
+            _stored_tokens = session_entry.last_prompt_tokens
+            if _stored_tokens > 0:
+                _approx_tokens = _stored_tokens
+                _token_source = "actual"
+            else:
+                _approx_tokens = estimate_messages_tokens_rough(history)
+                _token_source = "estimated"
+                # Note: rough estimates overestimate by 30-50% for code/JSON-heavy
+                # sessions, but that just means hygiene fires a bit early -- which
+                # is safe and harmless.  The 85% threshold already provides ample
+                # headroom (agent's own compressor runs at 50%).  A previous 1.4x
+                # multiplier tried to compensate by inflating the threshold, but
+                # 85% * 1.4 = 119% of context -- which exceeds the model's limit
+                # and prevented hygiene from ever firing for ~200K models (GLM-5).
+
+            # Hard safety valve: force compression if message count is
+            # extreme, regardless of token estimates.  This breaks the
+            # death spiral where API disconnects prevent token data
+            # collection, which prevents compression, which causes more
+            # disconnects.  400 messages is well above normal sessions
+            # but catches runaway growth before it becomes unrecoverable.
+            # Threshold is configurable via
+            # compression.hygiene_hard_message_limit.
+            # (#2153)
+            _HARD_MSG_LIMIT = _hyg_hard_msg_limit
+            _needs_compress = (
+                _approx_tokens >= _compress_token_threshold
+                or _msg_count >= _HARD_MSG_LIMIT
+            )
+
+            if not _needs_compress:
+                return history, False
+
+            logger.info(
+                "Session hygiene (%s): %s messages, ~%s tokens (%s) -- "
+                "auto-compressing (threshold: %s%% of %s = %s tokens)",
+                reason,
+                _msg_count, f"{_approx_tokens:,}", _token_source,
+                int(_hyg_threshold_pct * 100),
+                f"{_hyg_context_length:,}",
+                f"{_compress_token_threshold:,}",
+            )
+
+            _hyg_meta = {"thread_id": source.thread_id} if source.thread_id else None
+
+            try:
+                from run_agent import AIAgent
+
+                _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
+                    source=source,
+                    session_key=session_key,
+                    user_config=_hyg_data if isinstance(_hyg_data, dict) else None,
+                )
+                if not _hyg_runtime.get("api_key"):
+                    return history, False
+
+                _hyg_msgs = [
+                    {"role": m.get("role"), "content": m.get("content")}
+                    for m in history
+                    if m.get("role") in ("user", "assistant")
+                    and m.get("content")
+                ]
+
+                if len(_hyg_msgs) < 4:
+                    return history, False
+
+                _hyg_agent = AIAgent(
+                    **_hyg_runtime,
+                    model=_hyg_model,
+                    max_iterations=4,
+                    quiet_mode=True,
+                    skip_memory=True,
+                    enabled_toolsets=["memory"],
+                    session_id=session_entry.session_id,
+                )
+                try:
+                    _hyg_agent._print_fn = lambda *a, **kw: None
+
+                    loop = asyncio.get_running_loop()
+                    _compressed, _ = await loop.run_in_executor(
+                        None,
+                        lambda: _hyg_agent._compress_context(
+                            _hyg_msgs, "",
+                            approx_tokens=_approx_tokens,
+                        ),
+                    )
+
+                    # _compress_context ends the old session and creates
+                    # a new session_id. Write compressed messages into
+                    # the NEW session so the old transcript stays intact
+                    # and searchable via session_search.
+                    _hyg_new_sid = _hyg_agent.session_id
+                    if _hyg_new_sid != session_entry.session_id:
+                        session_entry.session_id = _hyg_new_sid
+                        self.session_store._save()
+
+                    self.session_store.rewrite_transcript(
+                        session_entry.session_id, _compressed
+                    )
+                    self._evict_cached_agent(session_key)
+                    # Reset stored token count -- transcript was rewritten.
+                    session_entry.last_prompt_tokens = 0
+                    history = _compressed
+                    _new_count = len(_compressed)
+                    _new_tokens = estimate_messages_tokens_rough(
+                        _compressed
+                    )
+
+                    logger.info(
+                        "Session hygiene (%s): compressed %s -> %s msgs, "
+                        "~%s -> ~%s tokens",
+                        reason,
+                        _msg_count, _new_count,
+                        f"{_approx_tokens:,}", f"{_new_tokens:,}",
+                    )
+
+                    if _new_tokens >= _warn_token_threshold:
+                        logger.warning(
+                            "Session hygiene (%s): still ~%s tokens after "
+                            "compression",
+                            reason,
+                            f"{_new_tokens:,}",
+                        )
+
+                    # If summary generation failed, the compressor inserted a
+                    # static fallback placeholder and the dropped turns are gone
+                    # for good. Surface a visible warning on the user-triggered
+                    # path; idle compression logs only.
+                    _comp = getattr(_hyg_agent, "context_compressor", None)
+                    if _comp is not None and getattr(_comp, "_last_summary_fallback_used", False):
+                        _dropped = getattr(_comp, "_last_summary_dropped_count", 0)
+                        _err = getattr(_comp, "_last_summary_error", None) or "unknown error"
+                        if notify_user:
+                            _warn_msg = (
+                                "⚠️ Context compression summary failed "
+                                f"({_err}). {_dropped} historical message(s) "
+                                "were removed and replaced with a placeholder. "
+                                "Earlier context is no longer recoverable. "
+                                "Consider /reset for a clean session, or check "
+                                "your auxiliary.compression model configuration."
+                            )
+                            try:
+                                _adapter = self.adapters.get(source.platform)
+                                if _adapter and source.chat_id:
+                                    await _adapter.send(source.chat_id, _warn_msg, metadata=_hyg_meta)
+                            except Exception as _werr:
+                                logger.warning(
+                                    "Failed to deliver compression-failure warning to user: %s",
+                                    _werr,
+                                )
+                        else:
+                            logger.warning(
+                                "Session hygiene (%s): summary fallback used; "
+                                "%s message(s) dropped (%s)",
+                                reason, _dropped, _err,
+                            )
+                    # Separately: if the user's CONFIGURED aux model failed and
+                    # we recovered by falling back to the main model, tell them
+                    # on the user-triggered path. Idle compression logs only.
+                    elif _comp is not None and getattr(_comp, "_last_aux_model_failure_model", None):
+                        _aux_model = getattr(_comp, "_last_aux_model_failure_model", "")
+                        _aux_err = getattr(_comp, "_last_aux_model_failure_error", None) or "unknown error"
+                        if notify_user:
+                            _aux_msg = (
+                                f"ℹ️ Configured compression model `{_aux_model}` "
+                                f"failed ({_aux_err}). Recovered using your main "
+                                "model -- context is intact -- but you may want to "
+                                "check `auxiliary.compression.model` in config.yaml."
+                            )
+                            try:
+                                _adapter = self.adapters.get(source.platform)
+                                if _adapter and source.chat_id:
+                                    await _adapter.send(source.chat_id, _aux_msg, metadata=_hyg_meta)
+                            except Exception as _werr:
+                                logger.warning(
+                                    "Failed to deliver aux-model-fallback notice to user: %s",
+                                    _werr,
+                                )
+                        else:
+                            logger.info(
+                                "Session hygiene (%s): configured compression "
+                                "model %s failed but main-model fallback recovered (%s)",
+                                reason, _aux_model, _aux_err,
+                            )
+                    return history, True
+                finally:
+                    self._cleanup_agent_resources(_hyg_agent)
+
+            except Exception as e:
+                logger.warning(
+                    "Session hygiene auto-compress failed (%s): %s", reason, e
+                )
+                return history, False
+        finally:
+            if (
+                claimed_running
+                and self._running_agents.get(session_key) is _AGENT_PENDING_SENTINEL
+            ):
+                self._release_running_agent_state(session_key)
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
@@ -6409,318 +6886,18 @@ class GatewayRunner:
         # Load conversation history from transcript
         history = self.session_store.load_transcript(session_entry.session_id)
         
-        # -----------------------------------------------------------------
         # Session hygiene: auto-compress pathologically large transcripts
-        #
-        # Long-lived gateway sessions can accumulate enough history that
-        # every new message rehydrates an oversized transcript, causing
-        # repeated truncation/context failures.  Detect this early and
-        # compress proactively — before the agent even starts.  (#628)
-        #
-        # Token source priority:
-        # 1. Actual API-reported prompt_tokens from the last turn
-        #    (stored in session_entry.last_prompt_tokens)
-        # 2. Rough char-based estimate (str(msg)//4). Overestimates
-        #    by 30-50% on code/JSON-heavy sessions, but that just
-        #    means hygiene fires a bit early — safe and harmless.
-        # -----------------------------------------------------------------
-        if history and len(history) >= 4:
-            from agent.model_metadata import (
-                estimate_messages_tokens_rough,
-                get_model_context_length,
-            )
-
-            # Read model + compression config from config.yaml.
-            # NOTE: hygiene threshold is intentionally HIGHER than the agent's
-            # own compressor (0.85 vs 0.50).  Hygiene is a safety net for
-            # sessions that grew too large between turns — it fires pre-agent
-            # to prevent API failures.  The agent's own compressor handles
-            # normal context management during its tool loop with accurate
-            # real token counts.  Having hygiene at 0.50 caused premature
-            # compression on every turn in long gateway sessions.
-            _hyg_model = "anthropic/claude-sonnet-4.6"
-            _hyg_threshold_pct = 0.85
-            _hyg_compression_enabled = True
-            _hyg_hard_msg_limit = 400
-            _hyg_config_context_length = None
-            _hyg_provider = None
-            _hyg_base_url = None
-            _hyg_api_key = None
-            _hyg_data = {}
-            try:
-                _hyg_data = _load_gateway_config()
-                if _hyg_data:
-                    # Resolve model name (same logic as run_sync)
-                    _model_cfg = _hyg_data.get("model", {})
-                    if isinstance(_model_cfg, str):
-                        _hyg_model = _model_cfg
-                    elif isinstance(_model_cfg, dict):
-                        _hyg_model = _model_cfg.get("default") or _model_cfg.get("model") or _hyg_model
-                        # Read explicit context_length override from model config
-                        # (same as run_agent.py lines 995-1005)
-                        _raw_ctx = _model_cfg.get("context_length")
-                        if _raw_ctx is not None:
-                            try:
-                                _hyg_config_context_length = int(_raw_ctx)
-                            except (TypeError, ValueError):
-                                pass
-                        # Read provider for accurate context detection
-                        _hyg_provider = _model_cfg.get("provider") or None
-                        _hyg_base_url = _model_cfg.get("base_url") or None
-
-                    # Read compression settings — only use enabled flag.
-                    # The threshold is intentionally separate from the agent's
-                    # compression.threshold (hygiene runs higher).
-                    _comp_cfg = _hyg_data.get("compression", {})
-                    if isinstance(_comp_cfg, dict):
-                        _hyg_compression_enabled = str(
-                            _comp_cfg.get("enabled", True)
-                        ).lower() in ("true", "1", "yes")
-                        _raw_hard_limit = _comp_cfg.get("hygiene_hard_message_limit")
-                        if _raw_hard_limit is not None:
-                            try:
-                                _parsed = int(_raw_hard_limit)
-                                if _parsed > 0:
-                                    _hyg_hard_msg_limit = _parsed
-                            except (TypeError, ValueError):
-                                pass
-
-                try:
-                    _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
-                        source=source,
-                        session_key=session_key,
-                        user_config=_hyg_data if isinstance(_hyg_data, dict) else None,
-                    )
-                    _hyg_provider = _hyg_runtime.get("provider") or _hyg_provider
-                    _hyg_base_url = _hyg_runtime.get("base_url") or _hyg_base_url
-                    _hyg_api_key = _hyg_runtime.get("api_key") or _hyg_api_key
-                except Exception:
-                    pass
-
-                # Check custom_providers per-model context_length
-                # (same fallback as run_agent.py lines 1171-1189).
-                # Must run after runtime resolution so _hyg_base_url is set.
-                if _hyg_config_context_length is None and _hyg_base_url:
-                    try:
-                        try:
-                            from hermes_cli.config import get_compatible_custom_providers as _gw_gcp
-                            _hyg_custom_providers = _gw_gcp(_hyg_data)
-                        except Exception:
-                            _hyg_custom_providers = _hyg_data.get("custom_providers")
-                            if not isinstance(_hyg_custom_providers, list):
-                                _hyg_custom_providers = []
-                        for _cp in _hyg_custom_providers:
-                            if not isinstance(_cp, dict):
-                                continue
-                            _cp_url = (_cp.get("base_url") or "").rstrip("/")
-                            if _cp_url and _cp_url == _hyg_base_url.rstrip("/"):
-                                _cp_models = _cp.get("models", {})
-                                if isinstance(_cp_models, dict):
-                                    _cp_model_cfg = _cp_models.get(_hyg_model, {})
-                                    if isinstance(_cp_model_cfg, dict):
-                                        _cp_ctx = _cp_model_cfg.get("context_length")
-                                        if _cp_ctx is not None:
-                                            _hyg_config_context_length = int(_cp_ctx)
-                                break
-                    except (TypeError, ValueError):
-                        pass
-            except Exception:
-                pass
-
-            if _hyg_compression_enabled:
-                _hyg_context_length = get_model_context_length(
-                    _hyg_model,
-                    base_url=_hyg_base_url or "",
-                    api_key=_hyg_api_key or "",
-                    config_context_length=_hyg_config_context_length,
-                    provider=_hyg_provider or "",
-                )
-                _compress_token_threshold = int(
-                    _hyg_context_length * _hyg_threshold_pct
-                )
-                _warn_token_threshold = int(_hyg_context_length * 0.95)
-
-                _msg_count = len(history)
-
-                # Prefer actual API-reported tokens from the last turn
-                # (stored in session entry) over the rough char-based estimate.
-                _stored_tokens = session_entry.last_prompt_tokens
-                if _stored_tokens > 0:
-                    _approx_tokens = _stored_tokens
-                    _token_source = "actual"
-                else:
-                    _approx_tokens = estimate_messages_tokens_rough(history)
-                    _token_source = "estimated"
-                    # Note: rough estimates overestimate by 30-50% for code/JSON-heavy
-                    # sessions, but that just means hygiene fires a bit early — which
-                    # is safe and harmless.  The 85% threshold already provides ample
-                    # headroom (agent's own compressor runs at 50%).  A previous 1.4x
-                    # multiplier tried to compensate by inflating the threshold, but
-                    # 85% * 1.4 = 119% of context — which exceeds the model's limit
-                    # and prevented hygiene from ever firing for ~200K models (GLM-5).
-
-                # Hard safety valve: force compression if message count is
-                # extreme, regardless of token estimates.  This breaks the
-                # death spiral where API disconnects prevent token data
-                # collection, which prevents compression, which causes more
-                # disconnects.  400 messages is well above normal sessions
-                # but catches runaway growth before it becomes unrecoverable.
-                # Threshold is configurable via
-                # compression.hygiene_hard_message_limit.
-                # (#2153)
-                _HARD_MSG_LIMIT = _hyg_hard_msg_limit
-                _needs_compress = (
-                    _approx_tokens >= _compress_token_threshold
-                    or _msg_count >= _HARD_MSG_LIMIT
-                )
-
-                if _needs_compress:
-                    logger.info(
-                        "Session hygiene: %s messages, ~%s tokens (%s) — auto-compressing "
-                        "(threshold: %s%% of %s = %s tokens)",
-                        _msg_count, f"{_approx_tokens:,}", _token_source,
-                        int(_hyg_threshold_pct * 100),
-                        f"{_hyg_context_length:,}",
-                        f"{_compress_token_threshold:,}",
-                    )
-
-                    _hyg_meta = {"thread_id": source.thread_id} if source.thread_id else None
-
-                    try:
-                        from run_agent import AIAgent
-
-                        _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
-                            source=source,
-                            session_key=session_key,
-                            user_config=_hyg_data if isinstance(_hyg_data, dict) else None,
-                        )
-                        if _hyg_runtime.get("api_key"):
-                            _hyg_msgs = [
-                                {"role": m.get("role"), "content": m.get("content")}
-                                for m in history
-                                if m.get("role") in ("user", "assistant")
-                                and m.get("content")
-                            ]
-
-                            if len(_hyg_msgs) >= 4:
-                                _hyg_agent = AIAgent(
-                                    **_hyg_runtime,
-                                    model=_hyg_model,
-                                    max_iterations=4,
-                                    quiet_mode=True,
-                                    skip_memory=True,
-                                    enabled_toolsets=["memory"],
-                                    session_id=session_entry.session_id,
-                                )
-                                try:
-                                    _hyg_agent._print_fn = lambda *a, **kw: None
-
-                                    loop = asyncio.get_running_loop()
-                                    _compressed, _ = await loop.run_in_executor(
-                                        None,
-                                        lambda: _hyg_agent._compress_context(
-                                            _hyg_msgs, "",
-                                            approx_tokens=_approx_tokens,
-                                        ),
-                                    )
-
-                                    # _compress_context ends the old session and creates
-                                    # a new session_id.  Write compressed messages into
-                                    # the NEW session so the old transcript stays intact
-                                    # and searchable via session_search.
-                                    _hyg_new_sid = _hyg_agent.session_id
-                                    if _hyg_new_sid != session_entry.session_id:
-                                        session_entry.session_id = _hyg_new_sid
-                                        self.session_store._save()
-
-                                    self.session_store.rewrite_transcript(
-                                        session_entry.session_id, _compressed
-                                    )
-                                    # Reset stored token count — transcript was rewritten
-                                    session_entry.last_prompt_tokens = 0
-                                    history = _compressed
-                                    _new_count = len(_compressed)
-                                    _new_tokens = estimate_messages_tokens_rough(
-                                        _compressed
-                                    )
-
-                                    logger.info(
-                                        "Session hygiene: compressed %s → %s msgs, "
-                                        "~%s → ~%s tokens",
-                                        _msg_count, _new_count,
-                                        f"{_approx_tokens:,}", f"{_new_tokens:,}",
-                                    )
-
-                                    if _new_tokens >= _warn_token_threshold:
-                                        logger.warning(
-                                            "Session hygiene: still ~%s tokens after "
-                                            "compression",
-                                            f"{_new_tokens:,}",
-                                        )
-
-                                    # If summary generation failed, the
-                                    # compressor inserted a static fallback
-                                    # placeholder and the dropped turns are
-                                    # gone for good.  Surface a visible
-                                    # warning to the gateway user — agent.log
-                                    # alone is invisible on TG/Discord/etc.
-                                    _comp = getattr(_hyg_agent, "context_compressor", None)
-                                    if _comp is not None and getattr(_comp, "_last_summary_fallback_used", False):
-                                        _dropped = getattr(_comp, "_last_summary_dropped_count", 0)
-                                        _err = getattr(_comp, "_last_summary_error", None) or "unknown error"
-                                        _warn_msg = (
-                                            "⚠️ Context compression summary failed "
-                                            f"({_err}). {_dropped} historical message(s) "
-                                            "were removed and replaced with a placeholder. "
-                                            "Earlier context is no longer recoverable. "
-                                            "Consider /reset for a clean session, or check "
-                                            "your auxiliary.compression model configuration."
-                                        )
-                                        try:
-                                            _adapter = self.adapters.get(source.platform)
-                                            if _adapter and source.chat_id:
-                                                await _adapter.send(source.chat_id, _warn_msg, metadata=_hyg_meta)
-                                        except Exception as _werr:
-                                            logger.warning(
-                                                "Failed to deliver compression-failure warning to user: %s",
-                                                _werr,
-                                            )
-                                    # Separately: if the user's CONFIGURED aux
-                                    # model failed and we recovered by falling
-                                    # back to the main model, tell them — a
-                                    # misconfigured auxiliary.compression.model
-                                    # is something only they can fix, and
-                                    # silent recovery would hide it.
-                                    elif _comp is not None and getattr(_comp, "_last_aux_model_failure_model", None):
-                                        _aux_model = getattr(_comp, "_last_aux_model_failure_model", "")
-                                        _aux_err = getattr(_comp, "_last_aux_model_failure_error", None) or "unknown error"
-                                        _aux_msg = (
-                                            f"ℹ️ Configured compression model `{_aux_model}` "
-                                            f"failed ({_aux_err}). Recovered using your main "
-                                            "model — context is intact — but you may want to "
-                                            "check `auxiliary.compression.model` in config.yaml."
-                                        )
-                                        try:
-                                            _adapter = self.adapters.get(source.platform)
-                                            if _adapter and source.chat_id:
-                                                await _adapter.send(source.chat_id, _aux_msg, metadata=_hyg_meta)
-                                        except Exception as _werr:
-                                            logger.warning(
-                                                "Failed to deliver aux-model-fallback notice to user: %s",
-                                                _werr,
-                                            )
-                                finally:
-                                    # Evict the cached agent so the next turn
-                                    # rebuilds its system prompt from current
-                                    # SOUL.md, memory, and skills.
-                                    self._evict_cached_agent(session_key)
-                                    self._cleanup_agent_resources(_hyg_agent)
-
-                    except Exception as e:
-                        logger.warning(
-                            "Session hygiene auto-compress failed: %s", e
-                        )
-
+        # before the agent starts.  The same helper is also used by the idle
+        # background watcher; keep this path as the last-minute safety net.
+        history, _ = await self._maybe_compress_session_hygiene(
+            session_key=session_key,
+            session_entry=session_entry,
+            source=source,
+            history=history,
+            reason="pre_message",
+            notify_user=True,
+            respect_active_guards=False,
+        )
         # First-message onboarding -- only on the very first interaction ever
         if not history and not self.session_store.has_any_sessions():
             context_prompt += (
