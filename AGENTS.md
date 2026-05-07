@@ -95,6 +95,34 @@ hermes skills update
 hermes -p <profile> skills update
 ```
 
+For long-lived local branches that are behind upstream, treat the update as an
+integration instead of a casual pull:
+
+```bash
+cd <repo>
+git fetch origin
+git status --short --branch
+
+# Preserve the exact pre-rebase state.
+git branch backup/pre-rebase-$(date +%Y%m%d-%H%M%S)
+
+# Clear a dirty tree before rebasing: either commit intentional repo changes or
+# stash temporary/local edits. Do not rebase with unreviewed dirty files.
+git stash push -u -m "pre-rebase local edits"   # only for temporary edits
+
+# Rebase on an integration branch first, then promote after validation.
+git switch -c integration/rebase-main
+git rebase origin/main
+```
+
+Resolve conflicts one commit at a time, then run the narrow tests for touched
+areas plus any high-risk surfaces involved (gateway adapters, skills, TUI,
+profiles/config, or tool orchestration). After validation, compare the result
+with `git log --oneline --left-right origin/main...HEAD` and `git diff --stat
+origin/main...HEAD` before replacing the running branch. For large divergences
+(hundreds of upstream commits or many overlapping files), keep the backup branch
+until the updated checkout has been used successfully.
+
 Do not edit bundled skills for local customization. Copy or install a user override instead. Treat resolution order as: profile skills > user-global skills > bundled skills. If code does not yet enforce an override rule you need, implement that explicitly rather than relying on duplicate names.
 
 For user-owned skill collections, keep a separate repo such as `~/hermes-user-skills/` and install or symlink into `~/.hermes/skills/` or a profile skill directory. This keeps personal changes versioned without polluting the upstream checkout.
