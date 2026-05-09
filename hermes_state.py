@@ -1226,6 +1226,99 @@ class SessionDB:
     # string content. The NUL byte is not legal in normal text, so this
     # cannot collide with real user content.
     _CONTENT_JSON_PREFIX = "\x00json:"
+    _DATA_IMAGE_URL_RE = re.compile(
+        r"^data:(?P<mime>image/[A-Za-z0-9.+-]+)(?:;[^,]*)*;base64,(?P<data>.*)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _INLINE_DATA_IMAGE_URL_RE = re.compile(
+        r"data:(?P<mime>image/[A-Za-z0-9.+-]+)"
+        r"(?:;[^,\s]*)*;base64,(?P<data>[A-Za-z0-9+/=\r\n]+)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _image_data_placeholder(cls, mime: str, b64_data: str) -> str:
+        """Return a compact text marker for elided image data URLs."""
+        compact_b64 = "".join(str(b64_data or "").split())
+        b64_len = len(compact_b64)
+        padding = len(compact_b64) - len(compact_b64.rstrip("="))
+        approx_bytes = max((b64_len * 3) // 4 - padding, 0)
+        return (
+            "[Image data elided: "
+            f"mime={str(mime or 'image/unknown').lower()}, "
+            f"base64_chars={b64_len}, "
+            f"approx_bytes={approx_bytes}]"
+        )
+
+    @classmethod
+    def _compact_data_image_url(cls, value: str) -> Optional[str]:
+        """Return a placeholder if *value* is exactly a data:image URL."""
+        if not isinstance(value, str):
+            return None
+        match = cls._DATA_IMAGE_URL_RE.match(value)
+        if not match:
+            return None
+        return cls._image_data_placeholder(match.group("mime"), match.group("data"))
+
+    @classmethod
+    def _sanitize_text_image_data_urls(cls, value: str) -> str:
+        """Replace inline image data URLs while preserving surrounding text."""
+        exact = cls._compact_data_image_url(value)
+        if exact is not None:
+            return exact
+        if not isinstance(value, str) or "data:image/" not in value.lower():
+            return value
+
+        def _replace(match: re.Match) -> str:
+            return cls._image_data_placeholder(match.group("mime"), match.group("data"))
+
+        return cls._INLINE_DATA_IMAGE_URL_RE.sub(_replace, value)
+
+    @classmethod
+    def _compact_image_part(cls, part: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        """Convert OpenAI-style data-URL image parts into text placeholders."""
+        if not isinstance(part, dict) or part.get("type") not in {
+            "image_url",
+            "input_image",
+        }:
+            return None
+
+        image_value = part.get("image_url")
+        url = ""
+        if isinstance(image_value, dict):
+            url = image_value.get("url", "")
+        elif isinstance(image_value, str):
+            url = image_value
+
+        placeholder = cls._compact_data_image_url(url)
+        if placeholder is None:
+            return None
+        return {"type": "text", "text": placeholder}
+
+    @classmethod
+    def _sanitize_content_for_storage(cls, content: Any) -> Any:
+        """Remove raw image data URLs from persisted/replayed content.
+
+        Current-turn native inference may need ``data:image`` parts, but once a
+        turn is written to the session DB the local path hint in the adjacent
+        text part is the useful long-term reference. Persist a compact marker
+        instead of base64 so historical context and protected tails cannot be
+        inflated by raw image bytes. The same sanitizer is applied on read for
+        backwards compatibility with rows written before this compaction.
+        """
+        if isinstance(content, str):
+            return cls._sanitize_text_image_data_urls(content)
+        if isinstance(content, list):
+            return [cls._sanitize_content_for_storage(item) for item in content]
+        if isinstance(content, dict):
+            compact_part = cls._compact_image_part(content)
+            if compact_part is not None:
+                return compact_part
+            return {
+                key: cls._sanitize_content_for_storage(value)
+                for key, value in content.items()
+            }
+        return content
 
     @classmethod
     def _encode_content(cls, content: Any) -> Any:
@@ -1237,10 +1330,12 @@ class SessionDB:
         raises ``ProgrammingError: Error binding parameter N: type 'list' is
         not supported`` when bound directly.
 
-        Returns the value unchanged when it's already a safe scalar, or a
-        sentinel-prefixed JSON string for lists/dicts. Paired with
-        :meth:`_decode_content` on read.
+        Raw ``data:image/...;base64,...`` payloads are replaced with compact
+        placeholders before storage. Returns the sanitized value unchanged when
+        it's already a safe scalar, or a sentinel-prefixed JSON string for
+        lists/dicts. Paired with :meth:`_decode_content` on read.
         """
+        content = cls._sanitize_content_for_storage(content)
         if content is None or isinstance(content, (str, bytes, int, float)):
             return content
         try:
@@ -1251,17 +1346,18 @@ class SessionDB:
 
     @classmethod
     def _decode_content(cls, content: Any) -> Any:
-        """Reverse :meth:`_encode_content`; returns scalars unchanged."""
+        """Reverse :meth:`_encode_content` and compact legacy image data."""
         if isinstance(content, str) and content.startswith(cls._CONTENT_JSON_PREFIX):
             try:
-                return json.loads(content[len(cls._CONTENT_JSON_PREFIX):])
+                decoded = json.loads(content[len(cls._CONTENT_JSON_PREFIX):])
+                return cls._sanitize_content_for_storage(decoded)
             except (json.JSONDecodeError, TypeError):
                 logger.warning(
                     "Failed to decode JSON-encoded message content; "
                     "returning raw string"
                 )
                 return content
-        return content
+        return cls._sanitize_content_for_storage(content)
 
     def append_message(
         self,
@@ -2671,4 +2767,3 @@ class SessionDB:
             result["error"] = str(exc)
 
         return result
-

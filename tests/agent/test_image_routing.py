@@ -250,23 +250,52 @@ class TestBuildNativeContentParts:
 
 
 class TestLargeImageHandling:
-    """Large images attach at native size; shrink is handled reactively at
-    retry time in ``run_agent._try_shrink_image_parts_in_messages`` rather
-    than proactively here.
-    """
+    """Large native images are proactively compacted before inference."""
 
-    def test_large_image_passes_through_unchanged(self, tmp_path: Path):
-        """A multi-MB image is attached as-is — no resize, no skip."""
+    def test_large_image_uses_resize_path(self, tmp_path: Path):
+        """A large local image is re-encoded before building its data URL."""
         from agent import image_routing as _ir
 
-        img = tmp_path / "medium.png"
-        # 200 KB of real bytes; not huge but enough to verify no size gate fires.
-        img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"X" * 200_000)
-        url = _ir._file_to_data_url(img)
+        img = tmp_path / "phone_upload.webp"
+        img.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + b"X" * (_ir._NATIVE_IMAGE_TARGET_BASE64_BYTES + 128)
+        )
+        resized_url = "data:image/png;base64,UkVTSVpFRA=="
+
+        with patch(
+            "tools.vision_tools._resize_image_for_vision",
+            return_value=resized_url,
+        ) as resize:
+            url = _ir._file_to_data_url(img)
+
+        assert url == resized_url
         assert url is not None
         assert url.startswith("data:image/png;base64,")
-        # Base64 expansion means output is ~4/3 of input, plus header.
-        assert len(url) > 200_000
+        resize.assert_called_once()
+        _, kwargs = resize.call_args
+        assert kwargs["mime_type"] == "image/png"
+        assert kwargs["max_base64_bytes"] == _ir._NATIVE_IMAGE_TARGET_BASE64_BYTES
+
+    def test_large_image_attaches_raw_when_resize_unavailable(self, tmp_path: Path):
+        """The proactive budget is soft; missing Pillow must not drop images."""
+        from agent import image_routing as _ir
+
+        img = tmp_path / "phone_upload.png"
+        img.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + b"X" * (_ir._NATIVE_IMAGE_TARGET_BASE64_BYTES + 128)
+        )
+
+        with patch(
+            "tools.vision_tools._resize_image_for_vision",
+            side_effect=ImportError("No module named PIL"),
+        ):
+            url = _ir._file_to_data_url(img)
+
+        assert url is not None
+        assert url.startswith("data:image/png;base64,")
+        assert len(url) > _ir._NATIVE_IMAGE_TARGET_BASE64_BYTES
 
     def test_missing_file_returns_none(self, tmp_path: Path):
         from agent import image_routing as _ir

@@ -8,6 +8,7 @@ pre-empt run_agent.py preflight; pre-message hygiene keeps a higher safety-net
 threshold for last-minute API-failure prevention.
 """
 
+import asyncio
 import importlib
 import sys
 import types
@@ -20,7 +21,7 @@ import pytest
 from agent.model_metadata import estimate_messages_tokens_rough
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, SendResult
-from gateway.session import SessionEntry, SessionSource
+from gateway.session import SessionEntry, SessionSource, SessionStore
 
 
 # ---------------------------------------------------------------------------
@@ -323,10 +324,12 @@ async def test_idle_session_hygiene_uses_stored_origin(monkeypatch):
     )
 
     runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
     runner.session_store = SimpleNamespace(
         _entries={session_key: session_entry},
         _ensure_loaded=MagicMock(),
         _is_session_expired=MagicMock(return_value=False),
+        idle_compression_candidates=MagicMock(return_value=[session_entry]),
     )
     runner._running_agents = {}
     runner._running_agents_ts = {}
@@ -353,6 +356,7 @@ async def test_idle_session_hygiene_uses_stored_origin(monkeypatch):
         idle_seconds=60,
         cooldown_seconds=1800,
         max_sessions=5,
+        token_threshold=1,
     )
 
     assert count == 1
@@ -390,10 +394,12 @@ async def test_idle_session_hygiene_skips_running_sessions():
     )
 
     runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
     runner.session_store = SimpleNamespace(
         _entries={session_key: session_entry},
         _ensure_loaded=MagicMock(),
         _is_session_expired=MagicMock(return_value=False),
+        idle_compression_candidates=MagicMock(return_value=[session_entry]),
     )
     runner._running_agents = {session_key: object()}
     runner._running_agents_ts = {}
@@ -407,11 +413,270 @@ async def test_idle_session_hygiene_skips_running_sessions():
         idle_seconds=60,
         cooldown_seconds=1800,
         max_sessions=5,
+        token_threshold=1,
     )
 
     assert count == 0
     runner._maybe_compress_session_hygiene.assert_not_called()
     assert runner._idle_compression_attempt_ts == {}
+
+
+@pytest.mark.asyncio
+async def test_idle_compression_scheduled_after_oversized_turn(monkeypatch):
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        idle_compression_delay_seconds=0,
+        idle_compression_cooldown_seconds=123,
+    )
+    runner._idle_compression_pending_tasks = {}
+    runner._idle_compression_after_delay = AsyncMock()
+
+    monkeypatch.setattr(
+        gateway_run,
+        "_load_gateway_config",
+        lambda: {"compression": {"enabled": True, "threshold": 0.50}},
+    )
+
+    runner._schedule_idle_compression_after_turn(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        last_prompt_tokens=60,
+        context_length=100,
+    )
+    await asyncio.sleep(0)
+
+    runner._idle_compression_after_delay.assert_awaited_once_with(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        token_threshold=50,
+        idle_seconds=0.0,
+        cooldown_seconds=123.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_compression_schedule_falls_back_when_context_length_missing(monkeypatch):
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        idle_compression_delay_seconds=0,
+        idle_compression_cooldown_seconds=123,
+    )
+    runner._idle_compression_pending_tasks = {}
+    runner._idle_compression_after_delay = AsyncMock()
+
+    monkeypatch.setattr(
+        gateway_run,
+        "_load_gateway_config",
+        lambda: {"compression": {"enabled": True, "threshold": 0.50}},
+    )
+    monkeypatch.setattr(
+        runner,
+        "_default_idle_compression_token_threshold",
+        lambda: 50,
+    )
+
+    runner._schedule_idle_compression_after_turn(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        last_prompt_tokens=60,
+        context_length=None,
+    )
+    await asyncio.sleep(0)
+
+    runner._idle_compression_after_delay.assert_awaited_once_with(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        token_threshold=50,
+        idle_seconds=0.0,
+        cooldown_seconds=123.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_final_compression_waits_for_delivery_callback(monkeypatch):
+    """Post-final compaction must not start until final delivery completes."""
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    adapter = HygieneCaptureAdapter()
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="dm",
+        user_id="12345",
+    )
+    entry = SessionEntry(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._background_tasks = set()
+    runner._idle_compression_threshold_percent = lambda: 0.50
+    runner._run_post_final_compression_after_delivery = AsyncMock()
+
+    runner._schedule_post_final_compression_after_delivery(
+        session_key=entry.session_key,
+        session_entry=entry,
+        source=source,
+        agent_result={
+            "last_prompt_tokens": 60,
+            "context_length": 100,
+            "completed": True,
+        },
+        response="final answer",
+        history=_make_history(4, content_size=10),
+        agent_messages=[],
+        run_generation=9,
+    )
+
+    runner._run_post_final_compression_after_delivery.assert_not_awaited()
+    callback = adapter.pop_post_delivery_callback(entry.session_key, generation=9)
+    assert callback is not None
+
+    callback()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    runner._run_post_final_compression_after_delivery.assert_awaited_once()
+    call_kwargs = runner._run_post_final_compression_after_delivery.await_args.kwargs
+    assert call_kwargs["session_key"] == entry.session_key
+    assert call_kwargs["session_id"] == "sess-1"
+    assert call_kwargs["source"] is source
+    assert call_kwargs["estimated_tokens"] >= 60
+
+
+@pytest.mark.asyncio
+async def test_post_final_compression_schedules_directly_after_streamed_delivery():
+    """Streaming runs already sent the final body, so no callback may fire later."""
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    adapter = HygieneCaptureAdapter()
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="dm",
+        user_id="12345",
+    )
+    entry = SessionEntry(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._background_tasks = set()
+    runner._idle_compression_threshold_percent = lambda: 0.50
+    runner._run_post_final_compression_after_delivery = AsyncMock()
+
+    runner._schedule_post_final_compression_after_delivery(
+        session_key=entry.session_key,
+        session_entry=entry,
+        source=source,
+        agent_result={
+            "last_prompt_tokens": 60,
+            "context_length": 100,
+            "completed": True,
+            "already_sent": True,
+        },
+        response="final answer",
+        history=_make_history(4, content_size=10),
+        agent_messages=[],
+        run_generation=9,
+    )
+
+    assert adapter.pop_post_delivery_callback(entry.session_key, generation=9) is None
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    runner._run_post_final_compression_after_delivery.assert_awaited_once()
+
+
+def test_post_final_estimate_ignores_stale_history_after_session_split():
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    huge_precompression_history = _make_large_history_tokens(50_000)
+    compressed_messages = [
+        {"role": "user", "content": "summary"},
+        {"role": "assistant", "content": "final answer"},
+    ]
+
+    estimate = runner._estimate_post_final_context_tokens(
+        agent_result={"last_prompt_tokens": 10, "history_offset": 0},
+        response="final answer",
+        history=huge_precompression_history,
+        agent_messages=compressed_messages,
+    )
+
+    assert estimate < 1_000
+
+
+@pytest.mark.asyncio
+async def test_post_final_compression_task_invokes_silent_hygiene():
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="dm",
+        user_id="12345",
+    )
+    entry = SessionEntry(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+
+    runner = object.__new__(GatewayRunner)
+    runner.session_store = MagicMock()
+    runner.session_store.is_current_session.return_value = True
+    runner.session_store._entries = {entry.session_key: entry}
+    runner.session_store._ensure_loaded = MagicMock()
+    runner._maybe_compress_session_hygiene = AsyncMock(
+        return_value=([{"role": "assistant", "content": "compressed"}], True)
+    )
+
+    await runner._run_post_final_compression_after_delivery(
+        session_key=entry.session_key,
+        session_id="sess-1",
+        source=source,
+        estimated_tokens=75,
+    )
+
+    runner._maybe_compress_session_hygiene.assert_awaited_once_with(
+        session_key=entry.session_key,
+        session_entry=entry,
+        source=source,
+        history=None,
+        reason="post_final",
+        notify_user=False,
+        respect_active_guards=True,
+        approx_tokens_override=75,
+    )
 
 
 @pytest.mark.asyncio
@@ -479,6 +744,14 @@ async def test_idle_session_hygiene_compresses_without_user_notice(monkeypatch, 
     runner.session_store.load_transcript.return_value = _make_history(6, content_size=400)
     runner.session_store.rewrite_transcript = MagicMock()
     runner.session_store._save = MagicMock()
+    runner.session_store.is_current_session.return_value = True
+    def _record_idle_compression(_session_key, *, old_session_id, new_session_id, last_prompt_tokens=0):
+        assert old_session_id == "sess-1"
+        session_entry.session_id = new_session_id
+        session_entry.last_prompt_tokens = last_prompt_tokens
+        runner.session_store._save()
+        return session_entry
+    runner.session_store.record_session_compression.side_effect = _record_idle_compression
     runner._running_agents = {}
     runner._running_agents_ts = {}
     runner._busy_ack_ts = {}
@@ -535,6 +808,176 @@ async def test_idle_session_hygiene_compresses_without_user_notice(monkeypatch, 
     assert session_key not in runner._running_agents
     assert session_key not in runner._running_agents_ts
     FakeIdleCompressAgent.last_instance.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_idle_session_hygiene_updates_real_session_store_mapping(
+    monkeypatch, tmp_path
+):
+    """Successful idle compression moves the session key to the new session id."""
+    import threading
+
+    class FakeCompressAgent:
+        def __init__(self, **kwargs):
+            self.session_id = kwargs["session_id"]
+            self._print_fn = None
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock()
+            self.context_compressor = SimpleNamespace()
+
+        def _compress_context(self, messages, *_args, **_kwargs):
+            self.session_id = f"{self.session_id}_compressed"
+            return ([{"role": "assistant", "content": "compressed idle"}], None)
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = FakeCompressAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="dm",
+        user_id="12345",
+    )
+    session_key = "agent:main:telegram:dm:12345"
+    session_entry = SessionEntry(
+        session_key=session_key,
+        session_id="sess-1",
+        created_at=datetime.now() - timedelta(minutes=10),
+        updated_at=datetime.now() - timedelta(minutes=10),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        last_prompt_tokens=60,
+    )
+    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    store._db = None
+    store._loaded = True
+    store._entries = {session_key: session_entry}
+    store.rewrite_transcript("sess-1", _make_history(6, content_size=100))
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner.adapters = {}
+    runner.session_store = store
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._busy_ack_ts = {}
+    runner._idle_compression_attempt_ts = {}
+    runner._idle_compression_attempt_state = {}
+    runner._idle_compression_events = {}
+    runner._agent_cache = {}
+    runner._agent_cache_lock = threading.Lock()
+    runner._session_model_overrides = {}
+
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100,
+    )
+
+    count = await runner._run_idle_session_hygiene(
+        idle_seconds=0,
+        cooldown_seconds=1800,
+        max_sessions=1,
+        token_threshold=50,
+        session_keys=[session_key],
+    )
+
+    assert count == 1
+    assert store._entries[session_key].session_id == "sess-1_compressed"
+    assert store._entries[session_key].last_prompt_tokens == 0
+    assert store.load_transcript("sess-1_compressed") == [
+        {"role": "assistant", "content": "compressed idle"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_idle_session_hygiene_failure_leaves_mapping_unchanged(
+    monkeypatch, tmp_path
+):
+    """Compression failure keeps the old mapping for next-turn preflight fallback."""
+    import threading
+
+    class FailingCompressAgent:
+        def __init__(self, **kwargs):
+            self.session_id = kwargs["session_id"]
+            self._print_fn = None
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock()
+            self.context_compressor = SimpleNamespace()
+
+        def _compress_context(self, messages, *_args, **_kwargs):
+            raise RuntimeError("summary provider timed out")
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = FailingCompressAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="dm",
+        user_id="12345",
+    )
+    session_key = "agent:main:telegram:dm:12345"
+    session_entry = SessionEntry(
+        session_key=session_key,
+        session_id="sess-1",
+        created_at=datetime.now() - timedelta(minutes=10),
+        updated_at=datetime.now() - timedelta(minutes=10),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        last_prompt_tokens=60,
+    )
+    original_history = _make_history(6, content_size=100)
+    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    store._db = None
+    store._loaded = True
+    store._entries = {session_key: session_entry}
+    store.rewrite_transcript("sess-1", original_history)
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner.adapters = {}
+    runner.session_store = store
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._busy_ack_ts = {}
+    runner._idle_compression_attempt_ts = {}
+    runner._idle_compression_attempt_state = {}
+    runner._idle_compression_events = {}
+    runner._agent_cache = {}
+    runner._agent_cache_lock = threading.Lock()
+    runner._session_model_overrides = {}
+
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100,
+    )
+
+    count = await runner._run_idle_session_hygiene(
+        idle_seconds=0,
+        cooldown_seconds=1800,
+        max_sessions=1,
+        token_threshold=50,
+        session_keys=[session_key],
+    )
+
+    assert count == 0
+    assert store._entries[session_key].session_id == "sess-1"
+    assert store._entries[session_key].last_prompt_tokens == 60
+    assert store.load_transcript("sess-1") == original_history
 
 
 @pytest.mark.asyncio

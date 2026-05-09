@@ -1,5 +1,7 @@
 """Tests for hermes_state.py — SessionDB SQLite CRUD, FTS5 search, export."""
 
+import base64
+import json
 import time
 import pytest
 from pathlib import Path
@@ -227,7 +229,7 @@ class TestMessageStorage:
             {"type": "text", "text": "describe this screenshot"},
             {
                 "type": "image_url",
-                "image_url": {"url": "data:image/png;base64,iVBORw0KG..."},
+                "image_url": {"url": "https://example.test/screenshot.png"},
             },
         ]
 
@@ -243,6 +245,65 @@ class TestMessageStorage:
         conv = db.get_messages_as_conversation("s1")
         assert len(conv) == 1
         assert conv[0] == {"role": "user", "content": content}
+
+    def test_multimodal_data_image_url_sanitized_on_write_and_read(self, db, tmp_path):
+        """Raw base64 image URLs must not persist into stored history."""
+        db.create_session(session_id="s1", source="cli")
+        image_path = tmp_path / "screenshot.png"
+        raw_image = b"not really a png but enough for length accounting"
+        b64 = base64.b64encode(raw_image).decode("ascii")
+        content = [
+            {
+                "type": "text",
+                "text": f"describe this\n\n[Image attached at: {image_path}]",
+            },
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{b64}"},
+            },
+        ]
+
+        db.append_message("s1", role="user", content=content)
+
+        with db._lock:
+            row = db._conn.execute(
+                "SELECT content FROM messages WHERE session_id = ?", ("s1",)
+            ).fetchone()
+        assert b64 not in row["content"]
+        assert "data:image/png;base64" not in row["content"]
+        assert "[Image attached at:" in row["content"]
+
+        msgs = db.get_messages("s1")
+        decoded = msgs[0]["content"]
+        assert decoded[0] == content[0]
+        assert decoded[1]["type"] == "text"
+        placeholder = decoded[1]["text"]
+        assert "Image data elided" in placeholder
+        assert "mime=image/png" in placeholder
+        assert f"base64_chars={len(b64)}" in placeholder
+        assert f"approx_bytes={len(raw_image)}" in placeholder
+        assert b64 not in json.dumps(decoded)
+
+    def test_decode_legacy_multimodal_data_image_url_compacts(self):
+        """Rows written before sanitization still decode without raw base64."""
+        raw_image = b"legacy image bytes"
+        b64 = base64.b64encode(raw_image).decode("ascii")
+        legacy_content = [
+            {"type": "text", "text": "old turn\n\n[Image attached at: /tmp/x.png]"},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            },
+        ]
+        encoded = SessionDB._CONTENT_JSON_PREFIX + json.dumps(legacy_content)
+
+        decoded = SessionDB._decode_content(encoded)
+
+        assert decoded[0] == legacy_content[0]
+        assert decoded[1]["type"] == "text"
+        assert "Image data elided" in decoded[1]["text"]
+        assert "mime=image/jpeg" in decoded[1]["text"]
+        assert b64 not in json.dumps(decoded)
 
     def test_dict_content_round_trip(self, db):
         """Dict-shaped content (e.g. provider wrappers) also round-trips."""
@@ -271,9 +332,10 @@ class TestMessageStorage:
         """`replace_messages` (used by /retry, /undo, /compress) must also
         handle list content without crashing."""
         db.create_session(session_id="s1", source="cli")
+        b64 = base64.b64encode(b"replace image").decode("ascii")
         content = [
             {"type": "text", "text": "look at this"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
         ]
 
         db.replace_messages(
@@ -286,7 +348,10 @@ class TestMessageStorage:
 
         msgs = db.get_messages("s1")
         assert len(msgs) == 2
-        assert msgs[0]["content"] == content
+        assert msgs[0]["content"][0] == content[0]
+        assert msgs[0]["content"][1]["type"] == "text"
+        assert "Image data elided" in msgs[0]["content"][1]["text"]
+        assert b64 not in json.dumps(msgs[0]["content"])
         assert msgs[1]["content"] == "I see a screenshot."
 
     def test_get_messages_as_conversation(self, db):
@@ -2909,4 +2974,3 @@ class TestFTS5ToolCallMigration:
             assert version == 11
         finally:
             session_db.close()
-

@@ -129,19 +129,12 @@ def decide_image_input_mode(
     return "text"
 
 
-# Image size handling is REACTIVE rather than proactive: we attempt native
-# attachment at full size regardless of provider, and rely on
-# ``run_agent._try_shrink_image_parts_in_messages`` to shrink + retry if
-# the provider rejects the request (e.g. Anthropic's hard 5 MB per-image
-# ceiling returned as HTTP 400 "image exceeds 5 MB maximum").
-#
-# Why reactive: our knowledge of provider ceilings is partial and evolving
-# (OpenAI accepts 49 MB+, Anthropic 5 MB, Gemini 100 MB, others unknown).
-# A proactive per-provider table would be stale the moment a provider raises
-# or lowers its limit, and silently degrading quality for users on providers
-# that would have accepted the full image is the worse failure mode.
-# The shrink-on-reject path loses 1 API call + maybe 1s of Pillow work when
-# it fires, which is cheaper than permanent quality loss.
+# Native image size handling uses a soft provider-neutral budget. A Telegram
+# photo around 413k base64 chars already bloated prompts by ~100k tokens, so
+# target well below that while preserving enough pixels for ordinary chat/phone
+# vision. If Pillow/resizing is unavailable, we still attach the original image
+# for the current turn; transcript storage sanitization handles history bloat.
+_NATIVE_IMAGE_TARGET_BASE64_BYTES = 384 * 1024
 
 
 def _sniff_mime_from_bytes(raw: bytes) -> Optional[str]:
@@ -205,26 +198,73 @@ def _guess_mime(path: Path, raw: Optional[bytes] = None) -> str:
     }.get(suffix, "image/jpeg")
 
 
-def _file_to_data_url(path: Path) -> Optional[str]:
-    """Encode a local image as a base64 data URL at its native size.
+def _estimated_data_url_len(raw_byte_count: int, mime: str) -> int:
+    """Approximate encoded data URL length without reading the whole file."""
+    b64_len = ((max(raw_byte_count, 0) + 2) // 3) * 4
+    return len(f"data:{mime};base64,") + b64_len
 
-    Size limits are NOT enforced here — the agent retry loop
-    (``run_agent._try_shrink_image_parts_in_messages``) shrinks on the
-    provider's first rejection. Keeping this simple means providers that
-    accept large images (OpenAI 49 MB+, Gemini 100 MB) don't pay a silent
-    quality tax just because one other provider is stricter.
 
-    Returns None only if the file can't be read (missing, permission
-    denied, etc.); the caller reports those paths in ``skipped``.
-    """
+def _raw_file_to_data_url(path: Path) -> Optional[str]:
+    """Encode a local image as a base64 data URL without resizing."""
     try:
         raw = path.read_bytes()
     except Exception as exc:
         logger.warning("image_routing: failed to read %s — %s", path, exc)
         return None
+    # Re-sniff against the full byte string so MIME remains correct even when
+    # a misleading extension came from an upstream platform cache.
     mime = _guess_mime(path, raw=raw)
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def _file_to_data_url(path: Path) -> Optional[str]:
+    """Encode a local image as a base64 data URL.
+
+    Files that would exceed the native image budget are routed through
+    ``tools.vision_tools._resize_image_for_vision`` at call time. The import is
+    intentionally local so Pillow remains a soft dependency and is not imported
+    while loading this module.
+
+    Returns None only if the file can't be read (missing, permission
+    denied, etc.); the caller reports those paths in ``skipped``. The native
+    budget is soft, not a hard attachment limit.
+    """
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as fh:
+            header = fh.read(64)
+    except Exception as exc:
+        logger.warning("image_routing: failed to read %s — %s", path, exc)
+        return None
+
+    mime = _guess_mime(path, raw=header)
+    if _estimated_data_url_len(file_size, mime) > _NATIVE_IMAGE_TARGET_BASE64_BYTES:
+        try:
+            from tools.vision_tools import _resize_image_for_vision
+            resized = _resize_image_for_vision(
+                path,
+                mime_type=mime,
+                max_base64_bytes=_NATIVE_IMAGE_TARGET_BASE64_BYTES,
+            )
+        except Exception as exc:
+            logger.warning("image_routing: failed to resize %s — %s", path, exc)
+            return _raw_file_to_data_url(path)
+
+        if resized and len(resized) <= _NATIVE_IMAGE_TARGET_BASE64_BYTES:
+            return resized
+
+        if resized:
+            logger.warning(
+                "image_routing: resized %s still exceeds soft budget "
+                "(%.1f KiB > %.1f KiB); attaching anyway",
+                path,
+                len(resized) / 1024,
+                _NATIVE_IMAGE_TARGET_BASE64_BYTES / 1024,
+            )
+            return resized
+
+    return _raw_file_to_data_url(path)
 
 
 def build_native_content_parts(
@@ -247,13 +287,14 @@ def build_native_content_parts(
     ``Runner._enrich_message_with_vision`` (``vision_analyze using image_url:
     <path>``) so behaviour is consistent across both image input modes.
 
-    Images are attached at their native size. If a provider rejects the
-    request because an image is too large (e.g. Anthropic's 5 MB per-image
-    ceiling), the agent's retry loop transparently shrinks and retries
-    once — see ``run_agent._try_shrink_image_parts_in_messages``.
+    Large images are offered to the resize/re-encode path before attachment.
+    If resizing support is unavailable, the original is still attached for the
+    current turn. If a provider still rejects the request because an image is
+    too large, the agent's retry loop transparently shrinks and retries once —
+    see ``run_agent._try_shrink_image_parts_in_messages``.
 
     Returns (content_parts, skipped_paths). Skipped paths are files that
-    couldn't be read from disk and are NOT advertised in the path hints.
+    couldn't be read and are NOT advertised in the path hints.
     """
     skipped: List[str] = []
     image_parts: List[Dict[str, Any]] = []

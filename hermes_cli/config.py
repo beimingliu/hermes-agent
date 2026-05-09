@@ -667,6 +667,11 @@ DEFAULT_CONFIG = {
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         "protect_last_n": 20,         # minimum recent messages to keep uncompressed
         "hygiene_hard_message_limit": 400,  # gateway session-hygiene force-compress threshold by message count
+        "gateway_idle_enabled": True,  # compact oversized gateway sessions after a quiet window
+        "gateway_idle_delay_seconds": 60,
+        "gateway_idle_check_interval_seconds": 30,
+        "gateway_idle_cooldown_seconds": 1800,
+        "gateway_idle_max_sessions_per_pass": 2,
     },
 
     # Anthropic prompt caching (Claude via OpenRouter or native Anthropic API).

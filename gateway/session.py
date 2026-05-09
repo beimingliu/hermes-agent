@@ -27,6 +27,16 @@ def _now() -> datetime:
     return datetime.now()
 
 
+def _sanitize_message_for_jsonl(message: Any) -> Any:
+    """Compact raw image data URLs before legacy JSONL persistence/replay."""
+    try:
+        from hermes_state import SessionDB
+        return SessionDB._sanitize_content_for_storage(message)
+    except Exception as exc:
+        logger.debug("Could not sanitize transcript message for JSONL: %s", exc)
+        return message
+
+
 # ---------------------------------------------------------------------------
 # PII redaction helpers
 # ---------------------------------------------------------------------------
@@ -978,6 +988,122 @@ class SessionStore:
                     entry.last_prompt_tokens = last_prompt_tokens
                 self._save()
 
+    def idle_compression_candidates(
+        self,
+        *,
+        token_threshold: int,
+        idle_seconds: float,
+        now: Optional[datetime] = None,
+        max_candidates: Optional[int] = None,
+        session_keys: Optional[List[str]] = None,
+    ) -> List[SessionEntry]:
+        """Return idle sessions whose last prompt tokens meet the threshold.
+
+        This is intentionally narrower than reset expiry: idle compression is
+        maintenance for active conversation lanes, so it skips entries that are
+        suspended, waiting for restart-resume, already expiry-finalized, missing
+        an origin, or protected by active background processes.
+        """
+        if token_threshold is None or token_threshold <= 0:
+            return []
+
+        try:
+            idle_cutoff = (now or _now()) - timedelta(
+                seconds=max(0.0, float(idle_seconds))
+            )
+        except (TypeError, ValueError):
+            idle_cutoff = (now or _now())
+        wanted_keys = set(session_keys or []) if session_keys is not None else None
+        limit = None
+        if max_candidates is not None:
+            try:
+                limit = max(0, int(max_candidates))
+            except (TypeError, ValueError):
+                limit = None
+            if limit == 0:
+                return []
+
+        candidates: List[SessionEntry] = []
+        with self._lock:
+            self._ensure_loaded_locked()
+            for key, entry in self._entries.items():
+                if wanted_keys is not None and key not in wanted_keys:
+                    continue
+                if getattr(entry, "suspended", False):
+                    continue
+                if getattr(entry, "resume_pending", False):
+                    continue
+                if getattr(entry, "expiry_finalized", False):
+                    continue
+                if getattr(entry, "origin", None) is None:
+                    continue
+                if (entry.last_prompt_tokens or 0) < token_threshold:
+                    continue
+                if entry.updated_at > idle_cutoff:
+                    continue
+                try:
+                    if self._is_session_expired(entry):
+                        continue
+                except Exception as exc:
+                    logger.debug(
+                        "reset policy check raised during idle compression "
+                        "candidate scan for %s: %s",
+                        entry.session_key, exc,
+                    )
+                    continue
+                if self._has_active_processes_fn is not None:
+                    try:
+                        if self._has_active_processes_fn(entry.session_key):
+                            continue
+                    except Exception as exc:
+                        logger.debug(
+                            "has_active_processes_fn raised during idle "
+                            "compression candidate scan for %s: %s",
+                            entry.session_key, exc,
+                        )
+                        continue
+                candidates.append(entry)
+
+        candidates.sort(key=lambda e: e.updated_at)
+        if limit is not None:
+            return candidates[:limit]
+        return candidates
+
+    def is_current_session(self, session_key: str, session_id: str) -> bool:
+        """Return True if ``session_key`` still points at ``session_id``."""
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            return bool(entry and entry.session_id == session_id)
+
+    def record_session_compression(
+        self,
+        session_key: str,
+        *,
+        old_session_id: str,
+        new_session_id: str,
+        last_prompt_tokens: int = 0,
+    ) -> Optional[SessionEntry]:
+        """Persist a compression-driven session_id rotation.
+
+        The update is conditional on the session key still pointing at the old
+        session. If a user turn, /reset, /resume, or restart recovery moved the
+        lane while background compression was running, the caller gets ``None``
+        and should leave the mapping untouched.
+        """
+        if not session_key or not old_session_id or not new_session_id:
+            return None
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            if entry is None or entry.session_id != old_session_id:
+                return None
+            entry.session_id = new_session_id
+            entry.last_prompt_tokens = max(0, int(last_prompt_tokens or 0))
+            entry.expiry_finalized = False
+            self._save()
+            return entry
+
     def suspend_session(self, session_key: str) -> bool:
         """Mark a session as suspended so it auto-resets on next access.
 
@@ -1290,9 +1416,10 @@ class SessionStore:
         
         # Also write legacy JSONL (keeps existing tooling working during transition)
         transcript_path = self.get_transcript_path(session_id)
+        jsonl_message = _sanitize_message_for_jsonl(message)
         with self._lock:
             with open(transcript_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(message, ensure_ascii=False) + "\n")
+                f.write(json.dumps(jsonl_message, ensure_ascii=False) + "\n")
     
     def rewrite_transcript(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         """Replace the entire transcript for a session with new messages.
@@ -1312,7 +1439,7 @@ class SessionStore:
         transcript_path = self.get_transcript_path(session_id)
         with open(transcript_path, "w", encoding="utf-8") as f:
             for msg in messages:
-                f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                f.write(json.dumps(_sanitize_message_for_jsonl(msg), ensure_ascii=False) + "\n")
 
     def load_transcript(self, session_id: str) -> List[Dict[str, Any]]:
         """Load all messages from a session's transcript."""
@@ -1334,7 +1461,9 @@ class SessionStore:
                     line = line.strip()
                     if line:
                         try:
-                            jsonl_messages.append(json.loads(line))
+                            jsonl_messages.append(
+                                _sanitize_message_for_jsonl(json.loads(line))
+                            )
                         except json.JSONDecodeError:
                             logger.warning(
                                 "Skipping corrupt line in transcript %s: %s",

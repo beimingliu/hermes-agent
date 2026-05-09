@@ -1,11 +1,14 @@
 """Tests for gateway session management."""
 
+import base64
 import json
 import pytest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig
 from gateway.session import (
+    SessionEntry,
     SessionSource,
     SessionStore,
     build_session_context,
@@ -473,6 +476,50 @@ class TestSessionStoreRewriteTranscript:
         reloaded = store.load_transcript(session_id)
         assert reloaded == []
 
+    def test_append_sanitizes_jsonl_multimodal_data_image(self, store):
+        session_id = "jsonl_image_append"
+        b64 = base64.b64encode(b"jsonl image bytes").decode("ascii")
+        content = [
+            {"type": "text", "text": "look\n\n[Image attached at: /tmp/a.png]"},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{b64}"},
+            },
+        ]
+
+        store.append_to_transcript(session_id, {"role": "user", "content": content})
+
+        raw_jsonl = store.get_transcript_path(session_id).read_text(encoding="utf-8")
+        assert b64 not in raw_jsonl
+        assert "data:image/png;base64" not in raw_jsonl
+        assert "Image data elided" in raw_jsonl
+
+        reloaded = store.load_transcript(session_id)
+        assert reloaded[0]["content"][0] == content[0]
+        assert reloaded[0]["content"][1]["type"] == "text"
+        assert "mime=image/png" in reloaded[0]["content"][1]["text"]
+
+    def test_rewrite_sanitizes_jsonl_multimodal_data_image(self, store):
+        session_id = "jsonl_image_rewrite"
+        b64 = base64.b64encode(b"rewrite image bytes").decode("ascii")
+        content = [
+            {"type": "text", "text": "replace"},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            },
+        ]
+
+        store.rewrite_transcript(session_id, [{"role": "user", "content": content}])
+
+        raw_jsonl = store.get_transcript_path(session_id).read_text(encoding="utf-8")
+        assert b64 not in raw_jsonl
+        assert "data:image/jpeg;base64" not in raw_jsonl
+
+        reloaded = store.load_transcript(session_id)
+        assert reloaded[0]["content"][1]["type"] == "text"
+        assert "mime=image/jpeg" in reloaded[0]["content"][1]["text"]
+
 
 class TestLoadTranscriptCorruptLines:
     """Regression: corrupt JSONL lines (e.g. from mid-write crash) must be
@@ -616,6 +663,38 @@ class TestLoadTranscriptPreferLongerSource:
         assert len(result) == 2
         # Should be the SQLite version (equal count → prefers SQLite)
         assert result[0]["content"] == "db-q"
+
+    def test_jsonl_longer_source_sanitizes_legacy_data_image_on_load(self, store_with_db):
+        """Legacy raw JSONL must be compacted before it is replayed."""
+        sid = "legacy_image_jsonl_session"
+        store_with_db._db.create_session(session_id=sid, source="gateway", model="m")
+        store_with_db._db.append_message(session_id=sid, role="assistant", content="db-only")
+
+        b64 = base64.b64encode(b"legacy jsonl image bytes").decode("ascii")
+        legacy_user = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "old image"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{b64}"},
+                },
+            ],
+        }
+        transcript_path = store_with_db.get_transcript_path(sid)
+        transcript_path.write_text(
+            json.dumps(legacy_user) + "\n"
+            + json.dumps({"role": "assistant", "content": "jsonl answer"}) + "\n",
+            encoding="utf-8",
+        )
+
+        result = store_with_db.load_transcript(sid)
+
+        assert len(result) == 2
+        assert result[0]["content"][1]["type"] == "text"
+        assert "Image data elided" in result[0]["content"][1]["text"]
+        assert b64 not in json.dumps(result)
+        assert "data:image/png;base64" not in json.dumps(result)
 
 
 class TestSessionStoreSwitchSession:
@@ -1197,6 +1276,134 @@ class TestLastPromptTokens:
 
         store.update_session("k1", last_prompt_tokens=0)
         assert entry.last_prompt_tokens == 0
+
+
+class TestIdleCompressionCandidates:
+    """SessionStore candidate selection for proactive gateway compression."""
+
+    def _entry(self, key, *, tokens, updated_at, active=True):
+        return SessionEntry(
+            session_key=key,
+            session_id=f"{key}-sid",
+            created_at=updated_at,
+            updated_at=updated_at,
+            origin=SessionSource(
+                platform=Platform.TELEGRAM,
+                chat_id=key,
+                chat_type="dm",
+                user_id="user",
+            ) if active else None,
+            platform=Platform.TELEGRAM,
+            chat_type="dm",
+            last_prompt_tokens=tokens,
+        )
+
+    def test_candidates_require_threshold_and_idle_delay(self, tmp_path):
+        config = GatewayConfig()
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        store._loaded = True
+        store._db = None
+        now = datetime.now()
+        idle_old = now - timedelta(seconds=120)
+
+        over_and_idle = self._entry("over", tokens=100, updated_at=idle_old)
+        under_threshold = self._entry("under", tokens=99, updated_at=idle_old)
+        too_recent = self._entry("recent", tokens=200, updated_at=now)
+        no_origin = self._entry(
+            "no-origin", tokens=200, updated_at=idle_old, active=False
+        )
+        store._entries = {
+            e.session_key: e
+            for e in (over_and_idle, under_threshold, too_recent, no_origin)
+        }
+
+        candidates = store.idle_compression_candidates(
+            token_threshold=100,
+            idle_seconds=60,
+            now=now,
+        )
+
+        assert candidates == [over_and_idle]
+
+    def test_candidates_skip_active_process_sessions(self, tmp_path):
+        config = GatewayConfig()
+        active_key = "active"
+        store = SessionStore(
+            sessions_dir=tmp_path,
+            config=config,
+            has_active_processes_fn=lambda key: key == active_key,
+        )
+        store._loaded = True
+        store._db = None
+        now = datetime.now()
+        idle_old = now - timedelta(seconds=120)
+        active = self._entry(active_key, tokens=200, updated_at=idle_old)
+        quiet = self._entry("quiet", tokens=200, updated_at=idle_old)
+        store._entries = {active.session_key: active, quiet.session_key: quiet}
+
+        candidates = store.idle_compression_candidates(
+            token_threshold=100,
+            idle_seconds=60,
+            now=now,
+        )
+
+        assert candidates == [quiet]
+
+
+class TestRecordSessionCompression:
+    def test_success_updates_mapping_and_resets_last_prompt_tokens(self, tmp_path):
+        config = GatewayConfig()
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        store._loaded = True
+        store._db = None
+        store._save = MagicMock()
+        entry = SessionEntry(
+            session_key="k1",
+            session_id="old",
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            last_prompt_tokens=150_000,
+        )
+        store._entries = {"k1": entry}
+
+        updated = store.record_session_compression(
+            "k1",
+            old_session_id="old",
+            new_session_id="new",
+            last_prompt_tokens=0,
+        )
+
+        assert updated is entry
+        assert store._entries["k1"].session_id == "new"
+        assert store._entries["k1"].last_prompt_tokens == 0
+        store._save.assert_called_once()
+
+    def test_failure_leaves_mapping_unchanged_when_session_moved(self, tmp_path):
+        config = GatewayConfig()
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        store._loaded = True
+        store._db = None
+        store._save = MagicMock()
+        entry = SessionEntry(
+            session_key="k1",
+            session_id="moved",
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            last_prompt_tokens=150_000,
+        )
+        store._entries = {"k1": entry}
+
+        updated = store.record_session_compression(
+            "k1",
+            old_session_id="old",
+            new_session_id="new",
+            last_prompt_tokens=0,
+        )
+
+        assert updated is None
+        assert store._entries["k1"].session_id == "moved"
+        assert store._entries["k1"].last_prompt_tokens == 150_000
+        store._save.assert_not_called()
 
 class TestRewriteTranscriptPreservesReasoning:
     """rewrite_transcript must not drop reasoning fields from SQLite."""

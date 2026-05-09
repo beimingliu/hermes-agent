@@ -1194,7 +1194,9 @@ class GatewayRunner:
         self._session_sources: "OrderedDict[str, SessionSource]" = OrderedDict()
         self._session_sources_max = 512
         self._idle_compression_attempt_ts: Dict[str, float] = {}
+        self._idle_compression_attempt_state: Dict[str, tuple[str, int]] = {}
         self._idle_compression_events: Dict[str, asyncio.Event] = {}
+        self._idle_compression_pending_tasks: Dict[str, asyncio.Task] = {}
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
         # system prompt (including memory) every turn — breaking prefix cache
@@ -3403,6 +3405,10 @@ class GatewayRunner:
         # Start background session expiry watcher to finalize expired sessions
         asyncio.create_task(self._session_expiry_watcher())
 
+        # Start proactive idle compression watcher so oversized gateway
+        # sessions compact before the next user turn arrives.
+        asyncio.create_task(self._idle_compression_watcher())
+
         # Start background kanban notifier — delivers `completed`, `blocked`,
         # `spawn_auto_blocked`, and `crashed` events to gateway subscribers
         # so human-in-the-loop workflows hear back without polling.
@@ -3427,67 +3433,477 @@ class GatewayRunner:
         
         return True
 
+    def _idle_compression_settings(self) -> dict:
+        """Return sanitized proactive idle-compression settings."""
+        return {
+            "enabled": bool(getattr(self.config, "idle_compression_enabled", True)),
+            "idle_seconds": max(
+                0.0,
+                float(getattr(self.config, "idle_compression_delay_seconds", 60.0)),
+            ),
+            "interval_seconds": max(
+                5.0,
+                float(
+                    getattr(
+                        self.config,
+                        "idle_compression_check_interval_seconds",
+                        30.0,
+                    )
+                ),
+            ),
+            "cooldown_seconds": max(
+                0.0,
+                float(
+                    getattr(
+                        self.config,
+                        "idle_compression_cooldown_seconds",
+                        1800.0,
+                    )
+                ),
+            ),
+            "max_sessions": max(
+                1,
+                int(
+                    getattr(
+                        self.config,
+                        "idle_compression_max_sessions_per_pass",
+                        2,
+                    )
+                ),
+            ),
+        }
+
+    def _idle_compression_threshold_percent(self) -> Optional[float]:
+        """Return compression.threshold when gateway idle compression is enabled."""
+        if not getattr(self.config, "idle_compression_enabled", True):
+            return None
+        cfg = _load_gateway_config()
+        comp_cfg = cfg.get("compression", {}) if isinstance(cfg, dict) else {}
+        if not isinstance(comp_cfg, dict):
+            comp_cfg = {}
+        if not is_truthy_value(comp_cfg.get("enabled", True), default=True):
+            return None
+        if not is_truthy_value(
+            comp_cfg.get("gateway_idle_enabled", True),
+            default=True,
+        ):
+            return None
+        try:
+            threshold = float(comp_cfg.get("threshold", 0.50))
+        except (TypeError, ValueError):
+            threshold = 0.50
+        return threshold if threshold > 0 else 0.50
+
+    def _default_idle_compression_token_threshold(self) -> Optional[int]:
+        """Compute the default-model idle compression token threshold."""
+        threshold_pct = self._idle_compression_threshold_percent()
+        if threshold_pct is None:
+            return None
+        cfg = _load_gateway_config()
+        model = _resolve_gateway_model(cfg) or "anthropic/claude-sonnet-4.6"
+        config_context_length = None
+        provider = ""
+        base_url = ""
+        model_cfg = cfg.get("model", {}) if isinstance(cfg, dict) else {}
+        if isinstance(model_cfg, dict):
+            provider = model_cfg.get("provider") or ""
+            base_url = model_cfg.get("base_url") or ""
+            raw_ctx = model_cfg.get("context_length")
+            if raw_ctx is not None:
+                try:
+                    config_context_length = int(raw_ctx)
+                except (TypeError, ValueError):
+                    config_context_length = None
+        try:
+            from agent.model_metadata import get_model_context_length
+
+            context_length = get_model_context_length(
+                model,
+                base_url=base_url,
+                api_key="",
+                config_context_length=config_context_length,
+                provider=provider,
+            )
+        except Exception:
+            return None
+        return max(1, int(context_length * threshold_pct))
+
+    def _schedule_idle_compression_after_turn(
+        self,
+        *,
+        session_key: str,
+        session_id: str,
+        last_prompt_tokens: int,
+        context_length: Optional[int],
+    ) -> None:
+        """Schedule a quiet idle compaction pass for an oversized completed turn."""
+        settings = self._idle_compression_settings()
+        if not settings["enabled"] or not session_key or not session_id:
+            return
+        try:
+            prompt_tokens = int(last_prompt_tokens or 0)
+            ctx_len = int(context_length or 0)
+        except (TypeError, ValueError):
+            return
+        if prompt_tokens <= 0:
+            return
+        threshold_pct = self._idle_compression_threshold_percent()
+        if threshold_pct is None:
+            return
+        if ctx_len > 0:
+            token_threshold = max(1, int(ctx_len * threshold_pct))
+        else:
+            # run_agent currently returns last_prompt_tokens but not the resolved
+            # context length. Fall back to the gateway's default-model threshold
+            # so completed oversized turns are still scheduled immediately; the
+            # periodic watcher uses the same fallback after restarts/backlog.
+            token_threshold = self._default_idle_compression_token_threshold()
+            if token_threshold is None or token_threshold <= 0:
+                return
+        if prompt_tokens < token_threshold:
+            return
+
+        pending = getattr(self, "_idle_compression_pending_tasks", None)
+        if pending is None:
+            pending = {}
+            self._idle_compression_pending_tasks = pending
+        old_task = pending.get(session_key)
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+
+        task = asyncio.create_task(
+            self._idle_compression_after_delay(
+                session_key=session_key,
+                session_id=session_id,
+                token_threshold=token_threshold,
+                idle_seconds=settings["idle_seconds"],
+                cooldown_seconds=settings["cooldown_seconds"],
+            )
+        )
+        pending[session_key] = task
+
+    async def _idle_compression_after_delay(
+        self,
+        *,
+        session_key: str,
+        session_id: str,
+        token_threshold: int,
+        idle_seconds: float,
+        cooldown_seconds: float,
+    ) -> None:
+        """Wait for the quiet window, then compress one session if still current."""
+        try:
+            if idle_seconds > 0:
+                await asyncio.sleep(idle_seconds)
+            if not self.session_store.is_current_session(session_key, session_id):
+                return
+            await self._run_idle_session_hygiene(
+                idle_seconds=idle_seconds,
+                cooldown_seconds=cooldown_seconds,
+                max_sessions=1,
+                token_threshold=token_threshold,
+                session_keys=[session_key],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Scheduled idle compression failed for %s: %s",
+                session_key, exc,
+            )
+        finally:
+            pending = getattr(self, "_idle_compression_pending_tasks", None)
+            if pending is not None and pending.get(session_key) is asyncio.current_task():
+                pending.pop(session_key, None)
+
+    def _estimate_post_final_context_tokens(
+        self,
+        *,
+        agent_result: dict,
+        response: str,
+        history: List[Dict[str, Any]],
+        agent_messages: List[Dict[str, Any]],
+    ) -> int:
+        """Estimate the prompt pressure the next turn will inherit.
+
+        The agent's ``last_prompt_tokens`` is the prompt used to produce the
+        final answer, so it does not include that final assistant output.  Add a
+        rough estimate for the delivered answer and compare it with a transcript
+        estimate as a conservative next-turn fallback.
+        """
+        try:
+            from agent.model_metadata import (
+                estimate_messages_tokens_rough,
+                estimate_tokens_rough,
+            )
+        except Exception:
+            return int(agent_result.get("last_prompt_tokens", 0) or 0)
+
+        last_prompt = int(agent_result.get("last_prompt_tokens", 0) or 0)
+        final_text_tokens = estimate_tokens_rough(response or "") if response else 0
+        prompt_plus_final = last_prompt + final_text_tokens
+
+        try:
+            history_len = int(agent_result.get("history_offset", len(history)) or 0)
+        except (TypeError, ValueError):
+            history_len = len(history)
+        new_messages = (
+            agent_messages[history_len:]
+            if isinstance(agent_messages, list) and len(agent_messages) > history_len
+            else []
+        )
+        # A zero history offset means the returned message list is already the
+        # successor transcript, which happens after compression splits a
+        # session.  Do not prepend the stale pre-compression history.
+        base_history = [] if history_len == 0 and new_messages else list(history or [])
+        transcript_projection = base_history + [
+            m for m in new_messages if isinstance(m, dict) and m.get("role") != "system"
+        ]
+        if not new_messages and response:
+            transcript_projection.extend(
+                [
+                    {"role": "user", "content": ""},
+                    {"role": "assistant", "content": response},
+                ]
+            )
+        transcript_estimate = (
+            estimate_messages_tokens_rough(transcript_projection)
+            if transcript_projection
+            else 0
+        )
+        return max(prompt_plus_final, transcript_estimate)
+
+    def _schedule_post_final_compression_after_delivery(
+        self,
+        *,
+        session_key: str,
+        session_entry: Any,
+        source: SessionSource,
+        agent_result: dict,
+        response: str,
+        history: List[Dict[str, Any]],
+        agent_messages: List[Dict[str, Any]],
+        run_generation: Optional[int],
+    ) -> None:
+        """Register a silent context compaction pass after final delivery."""
+        if not session_key or not session_entry or not source:
+            return
+        if agent_result.get("failed") or agent_result.get("partial"):
+            return
+        if agent_result.get("completed") is False:
+            return
+
+        threshold_pct = self._idle_compression_threshold_percent()
+        if threshold_pct is None:
+            return
+        try:
+            context_length = int(agent_result.get("context_length") or 0)
+        except (TypeError, ValueError):
+            context_length = 0
+        if context_length > 0:
+            token_threshold = max(1, int(context_length * threshold_pct))
+        else:
+            token_threshold = self._default_idle_compression_token_threshold()
+            if token_threshold is None or token_threshold <= 0:
+                return
+
+        estimated_tokens = self._estimate_post_final_context_tokens(
+            agent_result=agent_result,
+            response=response or "",
+            history=history or [],
+            agent_messages=agent_messages or [],
+        )
+        if estimated_tokens < token_threshold:
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        session_id = str(session_entry.session_id)
+        logger.info(
+            "Post-final compression scheduled for %s: next turn ~%s tokens "
+            ">= %s threshold",
+            session_key,
+            f"{estimated_tokens:,}",
+            f"{token_threshold:,}",
+        )
+
+        def _spawn() -> None:
+            task = loop.create_task(
+                self._run_post_final_compression_after_delivery(
+                    session_key=session_key,
+                    session_id=session_id,
+                    source=source,
+                    estimated_tokens=estimated_tokens,
+                )
+            )
+            background_tasks = getattr(self, "_background_tasks", None)
+            if isinstance(background_tasks, set):
+                try:
+                    background_tasks.add(task)
+                    task.add_done_callback(background_tasks.discard)
+                except TypeError:
+                    pass
+
+        # Streaming responses may already have delivered the final body before
+        # this point.  There may be no later platform send to pop a callback, so
+        # schedule directly rather than leaving a stale post-delivery callback.
+        if agent_result.get("already_sent"):
+            loop.call_soon(_spawn)
+            return
+
+        adapter = self.adapters.get(source.platform) if source.platform else None
+        if adapter is None or not hasattr(adapter, "register_post_delivery_callback"):
+            logger.info(
+                "Post-final compression skipped for %s: adapter has no "
+                "post-delivery callback support",
+                session_key,
+            )
+            return
+
+        def _after_delivery() -> None:
+            try:
+                loop.call_soon_threadsafe(_spawn)
+            except RuntimeError:
+                pass
+
+        try:
+            adapter.register_post_delivery_callback(
+                session_key,
+                _after_delivery,
+                generation=run_generation,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Post-final compression callback registration failed for %s: %s",
+                session_key,
+                exc,
+            )
+
+    async def _run_post_final_compression_after_delivery(
+        self,
+        *,
+        session_key: str,
+        session_id: str,
+        source: SessionSource,
+        estimated_tokens: int,
+    ) -> None:
+        """Run post-final compression once the adapter has delivered output."""
+        if not session_key or not session_id:
+            return
+        if not self.session_store.is_current_session(session_key, session_id):
+            logger.info(
+                "Post-final compression skipped for %s: session moved before compaction",
+                session_key,
+            )
+            return
+        entry = None
+        try:
+            self.session_store._ensure_loaded()
+            entry = self.session_store._entries.get(session_key)
+        except Exception:
+            entry = None
+        if entry is None or entry.session_id != session_id:
+            return
+
+        await self._maybe_compress_session_hygiene(
+            session_key=session_key,
+            session_entry=entry,
+            source=source,
+            history=None,
+            reason="post_final",
+            notify_user=False,
+            respect_active_guards=True,
+            approx_tokens_override=estimated_tokens,
+        )
+
+    async def _idle_compression_watcher(self) -> None:
+        """Periodic fallback for idle sessions already oversized at startup."""
+        while self._running:
+            settings = self._idle_compression_settings()
+            await asyncio.sleep(settings["interval_seconds"])
+            if not self._running:
+                break
+            if not settings["enabled"]:
+                continue
+            try:
+                compressed = await self._run_idle_session_hygiene(
+                    idle_seconds=settings["idle_seconds"],
+                    cooldown_seconds=settings["cooldown_seconds"],
+                    max_sessions=settings["max_sessions"],
+                )
+                if compressed:
+                    logger.info(
+                        "Idle session hygiene: compressed %d session(s)",
+                        compressed,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Idle session hygiene failed: %s", exc)
+
     async def _run_idle_session_hygiene(
         self,
         *,
-        idle_seconds: float = 300.0,
+        idle_seconds: float = 60.0,
         cooldown_seconds: float = 1800.0,
         max_sessions: int = 2,
+        token_threshold: Optional[int] = None,
+        session_keys: Optional[List[str]] = None,
     ) -> int:
         """Compress oversized gateway transcripts while their sessions are idle."""
-        self.session_store._ensure_loaded()
+        if not self._idle_compression_settings()["enabled"]:
+            return 0
+        if token_threshold is None:
+            token_threshold = self._default_idle_compression_token_threshold()
+        if token_threshold is None or token_threshold <= 0:
+            return 0
+
         attempts = getattr(self, "_idle_compression_attempt_ts", None)
         if attempts is None:
             attempts = {}
             self._idle_compression_attempt_ts = attempts
+        attempt_state = getattr(self, "_idle_compression_attempt_state", None)
+        if attempt_state is None:
+            attempt_state = {}
+            self._idle_compression_attempt_state = attempt_state
         events = getattr(self, "_idle_compression_events", None)
         if events is None:
             events = {}
             self._idle_compression_events = events
 
+        candidates = self.session_store.idle_compression_candidates(
+            token_threshold=int(token_threshold),
+            idle_seconds=idle_seconds,
+            max_candidates=None,
+            session_keys=session_keys,
+        )
+
         now_ts = time.time()
         compressed_count = 0
-        for session_key, session_entry in list(self.session_store._entries.items()):
+        for session_entry in candidates:
             if compressed_count >= max_sessions:
                 break
-            if getattr(session_entry, "suspended", False):
-                continue
-            if getattr(session_entry, "resume_pending", False):
-                continue
-            if getattr(session_entry, "expiry_finalized", False):
-                continue
+            session_key = session_entry.session_key
             if session_key in getattr(self, "_running_agents", {}):
                 continue
             if session_key in events:
                 continue
 
-            last_attempt = float(attempts.get(session_key, 0.0) or 0.0)
-            if last_attempt and now_ts - last_attempt < cooldown_seconds:
-                continue
-
-            updated_at = getattr(session_entry, "updated_at", None)
-            if updated_at is None:
-                continue
-            try:
-                idle_age = (datetime.now() - updated_at).total_seconds()
-            except Exception:
-                continue
-            if idle_age < idle_seconds:
-                continue
-
-            try:
-                if self.session_store._is_session_expired(session_entry):
+            signature = (
+                session_entry.session_id,
+                int(session_entry.last_prompt_tokens or 0),
+            )
+            if attempt_state.get(session_key) == signature:
+                last_attempt = float(attempts.get(session_key, 0.0) or 0.0)
+                if (
+                    cooldown_seconds <= 0
+                    or not last_attempt
+                    or now_ts - last_attempt < cooldown_seconds
+                ):
                     continue
-            except Exception:
-                continue
-
-            try:
-                from tools.process_registry import process_registry
-
-                if process_registry.has_active_for_session(session_key):
-                    continue
-            except Exception:
-                pass
 
             source = getattr(session_entry, "origin", None)
             if source is None:
@@ -3496,6 +3912,7 @@ class GatewayRunner:
             idle_done = asyncio.Event()
             events[session_key] = idle_done
             attempts[session_key] = time.time()
+            attempt_state[session_key] = signature
             try:
                 _, compressed = await self._maybe_compress_session_hygiene(
                     session_key=session_key,
@@ -3630,18 +4047,6 @@ class GatewayRunner:
                         logger.info(
                             "Session expiry done: %d finalized", _done,
                         )
-
-                # Pre-compress oversized idle transcripts so the next user
-                # turn does not pay the full compression cost on arrival.
-                try:
-                    _idle_compressed = await self._run_idle_session_hygiene()
-                    if _idle_compressed:
-                        logger.info(
-                            "Idle session hygiene: compressed %d session(s)",
-                            _idle_compressed,
-                        )
-                except Exception as _e:
-                    logger.debug("Idle session hygiene failed: %s", _e)
 
                 # Sweep agents that have been idle beyond the TTL regardless
                 # of session reset policy.  This catches sessions with very
@@ -6342,25 +6747,18 @@ class GatewayRunner:
         reason: str = "pre_message",
         notify_user: bool = True,
         respect_active_guards: bool = False,
+        approx_tokens_override: Optional[int] = None,
     ) -> tuple[List[Dict[str, Any]], bool]:
         """Auto-compress pathologically large gateway transcripts."""
-        history = (
-            history
-            if history is not None
-            else self.session_store.load_transcript(session_entry.session_id)
-        )
-        if not history or len(history) < 4:
-            return history or [], False
-
         claimed_running = False
         if respect_active_guards:
             if session_key in getattr(self, "_running_agents", {}):
-                return history, False
+                return history or [], False
             try:
                 from tools.process_registry import process_registry
 
                 if process_registry.has_active_for_session(session_key):
-                    return history, False
+                    return history or [], False
             except Exception:
                 pass
             self._running_agents[session_key] = _AGENT_PENDING_SENTINEL
@@ -6368,6 +6766,14 @@ class GatewayRunner:
             claimed_running = True
 
         try:
+            history = (
+                history
+                if history is not None
+                else self.session_store.load_transcript(session_entry.session_id)
+            )
+            if not history or len(history) < 4:
+                return history or [], False
+
             from agent.model_metadata import (
                 estimate_messages_tokens_rough,
                 get_model_context_length,
@@ -6480,7 +6886,7 @@ class GatewayRunner:
             if not _hyg_compression_enabled:
                 return history, False
 
-            if reason == "idle":
+            if reason in ("idle", "post_final"):
                 _hyg_threshold_pct = _hyg_idle_threshold_pct
 
             _hyg_context_length = get_model_context_length(
@@ -6497,22 +6903,33 @@ class GatewayRunner:
 
             _msg_count = len(history)
 
-            # Prefer actual API-reported tokens from the last turn
-            # (stored in session entry) over the rough char-based estimate.
-            _stored_tokens = session_entry.last_prompt_tokens
-            if _stored_tokens > 0:
-                _approx_tokens = _stored_tokens
-                _token_source = "actual"
+            # Prefer caller-provided next-turn estimates for post-final
+            # compaction, because the last API prompt does not include the
+            # final assistant answer that was just delivered.
+            try:
+                _override_tokens = int(approx_tokens_override or 0)
+            except (TypeError, ValueError):
+                _override_tokens = 0
+            if _override_tokens > 0:
+                _approx_tokens = _override_tokens
+                _token_source = "override"
             else:
-                _approx_tokens = estimate_messages_tokens_rough(history)
-                _token_source = "estimated"
-                # Note: rough estimates overestimate by 30-50% for code/JSON-heavy
-                # sessions, but that just means hygiene fires a bit early -- which
-                # is safe and harmless.  The 85% threshold already provides ample
-                # headroom (agent's own compressor runs at 50%).  A previous 1.4x
-                # multiplier tried to compensate by inflating the threshold, but
-                # 85% * 1.4 = 119% of context -- which exceeds the model's limit
-                # and prevented hygiene from ever firing for ~200K models (GLM-5).
+                # Prefer actual API-reported tokens from the last turn
+                # (stored in session entry) over the rough char-based estimate.
+                _stored_tokens = session_entry.last_prompt_tokens
+                if _stored_tokens > 0:
+                    _approx_tokens = _stored_tokens
+                    _token_source = "actual"
+                else:
+                    _approx_tokens = estimate_messages_tokens_rough(history)
+                    _token_source = "estimated"
+                    # Note: rough estimates overestimate by 30-50% for code/JSON-heavy
+                    # sessions, but that just means hygiene fires a bit early -- which
+                    # is safe and harmless.  The 85% threshold already provides ample
+                    # headroom (agent's own compressor runs at 50%).  A previous 1.4x
+                    # multiplier tried to compensate by inflating the threshold, but
+                    # 85% * 1.4 = 119% of context -- which exceeds the model's limit
+                    # and prevented hygiene from ever firing for ~200K models (GLM-5).
 
             # Hard safety valve: force compression if message count is
             # extreme, regardless of token estimates.  This breaks the
@@ -6573,34 +6990,85 @@ class GatewayRunner:
                     skip_memory=True,
                     enabled_toolsets=["memory"],
                     session_id=session_entry.session_id,
+                    platform=source.platform.value if source.platform else None,
+                    user_id=source.user_id,
+                    user_name=source.user_name,
+                    chat_id=source.chat_id,
+                    chat_name=source.chat_name,
+                    chat_type=source.chat_type,
+                    thread_id=source.thread_id,
+                    gateway_session_key=session_key,
+                    session_db=getattr(self, "_session_db", None),
                 )
                 try:
                     _hyg_agent._print_fn = lambda *a, **kw: None
+                    _compressor = getattr(_hyg_agent, "context_compressor", None)
+                    _has_content_to_compress = getattr(
+                        _compressor,
+                        "has_content_to_compress",
+                        None,
+                    )
+                    if callable(_has_content_to_compress) and not _has_content_to_compress(_hyg_msgs):
+                        logger.info(
+                            "Session hygiene (%s): session %s is over threshold "
+                            "but has no compressible unprotected content",
+                            reason,
+                            session_key,
+                        )
+                        return history, False
 
                     loop = asyncio.get_running_loop()
-                    _compressed, _ = await loop.run_in_executor(
+                    _compress_future = loop.run_in_executor(
                         None,
                         lambda: _hyg_agent._compress_context(
                             _hyg_msgs, "",
                             approx_tokens=_approx_tokens,
                         ),
                     )
+                    # Do not wrap this executor future in asyncio.wait_for:
+                    # _compress_context runs in a worker thread and cannot be
+                    # cancelled safely once started. A timeout could return to
+                    # the caller while the thread later rotates the SQLite
+                    # session underneath an unchanged gateway mapping. Awaiting
+                    # keeps the mapping update atomic after transcript rewrite;
+                    # the active-session guard still prevents user-turn races.
+                    _compressed, _ = await _compress_future
 
-                    # _compress_context ends the old session and creates
-                    # a new session_id. Write compressed messages into
-                    # the NEW session so the old transcript stays intact
-                    # and searchable via session_search.
+                    # _compress_context ends the old session and creates a new
+                    # session_id. Write compressed messages into the NEW
+                    # session before moving the session_key mapping; if rewrite
+                    # fails, the old mapping stays intact and run_agent.py's
+                    # next-turn preflight remains the fallback.
+                    _hyg_old_sid = session_entry.session_id
                     _hyg_new_sid = _hyg_agent.session_id
-                    if _hyg_new_sid != session_entry.session_id:
-                        session_entry.session_id = _hyg_new_sid
-                        self.session_store._save()
+                    if not self.session_store.is_current_session(
+                        session_key, _hyg_old_sid,
+                    ):
+                        logger.info(
+                            "Session hygiene (%s): session %s moved while "
+                            "compression was running; keeping existing mapping",
+                            reason, session_key,
+                        )
+                        return history, False
 
                     self.session_store.rewrite_transcript(
-                        session_entry.session_id, _compressed
+                        _hyg_new_sid, _compressed
                     )
+                    updated_entry = self.session_store.record_session_compression(
+                        session_key,
+                        old_session_id=_hyg_old_sid,
+                        new_session_id=_hyg_new_sid,
+                        last_prompt_tokens=0,
+                    )
+                    if updated_entry is None:
+                        logger.info(
+                            "Session hygiene (%s): session %s changed before "
+                            "mapping update; keeping existing mapping",
+                            reason, session_key,
+                        )
+                        return history, False
+                    session_entry = updated_entry
                     self._evict_cached_agent(session_key)
-                    # Reset stored token count -- transcript was rewritten.
-                    session_entry.last_prompt_tokens = 0
                     history = _compressed
                     _new_count = len(_compressed)
                     _new_tokens = estimate_messages_tokens_rough(
@@ -7295,10 +7763,37 @@ class GatewayRunner:
             # Token counts and model are now persisted by the agent directly.
             # Keep only last_prompt_tokens here for context-window tracking and
             # compression decisions.
+            _turn_last_prompt_tokens = agent_result.get("last_prompt_tokens", 0) or 0
             self.session_store.update_session(
                 session_entry.session_key,
-                last_prompt_tokens=agent_result.get("last_prompt_tokens", 0),
+                last_prompt_tokens=_turn_last_prompt_tokens,
             )
+            if (
+                not agent_result.get("failed")
+                and not agent_result.get("partial")
+                and agent_result.get("completed") is not False
+            ):
+                self._schedule_post_final_compression_after_delivery(
+                    session_key=session_entry.session_key,
+                    session_entry=session_entry,
+                    source=source,
+                    agent_result=agent_result,
+                    response=response,
+                    history=history,
+                    agent_messages=agent_messages,
+                    run_generation=run_generation,
+                )
+            if (
+                not agent_result.get("failed")
+                and not agent_result.get("partial")
+                and agent_result.get("completed") is not False
+            ):
+                self._schedule_idle_compression_after_turn(
+                    session_key=session_entry.session_key,
+                    session_id=session_entry.session_id,
+                    last_prompt_tokens=_turn_last_prompt_tokens,
+                    context_length=agent_result.get("context_length"),
+                )
 
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))

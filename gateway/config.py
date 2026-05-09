@@ -448,6 +448,16 @@ class GatewayConfig:
     # fresh session exactly as if the reset policy had fired.  0 = disabled.
     session_store_max_age_days: int = 90
 
+    # Proactive context compression for gateway sessions.  After a turn pushes
+    # a session over compression.threshold, the gateway waits briefly for idle
+    # time and then compacts in the background so the next user message does
+    # not pay run_agent.py's synchronous preflight-compression cost.
+    idle_compression_enabled: bool = True
+    idle_compression_delay_seconds: float = 60.0
+    idle_compression_check_interval_seconds: float = 30.0
+    idle_compression_cooldown_seconds: float = 1800.0
+    idle_compression_max_sessions_per_pass: int = 2
+
     def get_connected_platforms(self) -> List[Platform]:
         """Return list of platforms that are enabled and configured."""
         connected = []
@@ -542,6 +552,11 @@ class GatewayConfig:
             "profile_routes": self.profile_routes,
             "streaming": self.streaming.to_dict(),
             "session_store_max_age_days": self.session_store_max_age_days,
+            "idle_compression_enabled": self.idle_compression_enabled,
+            "idle_compression_delay_seconds": self.idle_compression_delay_seconds,
+            "idle_compression_check_interval_seconds": self.idle_compression_check_interval_seconds,
+            "idle_compression_cooldown_seconds": self.idle_compression_cooldown_seconds,
+            "idle_compression_max_sessions_per_pass": self.idle_compression_max_sessions_per_pass,
         }
     
     @classmethod
@@ -596,6 +611,28 @@ class GatewayConfig:
         except (TypeError, ValueError):
             session_store_max_age_days = 90
 
+        idle_compression_enabled = _coerce_bool(
+            data.get("idle_compression_enabled"), True
+        )
+        idle_compression_delay_seconds = max(
+            0.0,
+            _coerce_float(data.get("idle_compression_delay_seconds"), 60.0),
+        )
+        idle_compression_check_interval_seconds = max(
+            5.0,
+            _coerce_float(
+                data.get("idle_compression_check_interval_seconds"), 30.0
+            ),
+        )
+        idle_compression_cooldown_seconds = max(
+            0.0,
+            _coerce_float(data.get("idle_compression_cooldown_seconds"), 1800.0),
+        )
+        idle_compression_max_sessions_per_pass = max(
+            1,
+            _coerce_int(data.get("idle_compression_max_sessions_per_pass"), 2),
+        )
+
         return cls(
             platforms=platforms,
             default_reset_policy=default_policy,
@@ -612,6 +649,11 @@ class GatewayConfig:
             profile_routes=data.get("profile_routes") if isinstance(data.get("profile_routes"), dict) else {},
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,
+            idle_compression_enabled=idle_compression_enabled,
+            idle_compression_delay_seconds=idle_compression_delay_seconds,
+            idle_compression_check_interval_seconds=idle_compression_check_interval_seconds,
+            idle_compression_cooldown_seconds=idle_compression_cooldown_seconds,
+            idle_compression_max_sessions_per_pass=idle_compression_max_sessions_per_pass,
         )
 
     def get_unauthorized_dm_behavior(self, platform: Optional[Platform] = None) -> str:
@@ -702,6 +744,38 @@ def load_gateway_config() -> GatewayConfig:
             streaming_cfg = yaml_cfg.get("streaming")
             if isinstance(streaming_cfg, dict):
                 gw_data["streaming"] = streaming_cfg
+
+            compression_cfg = yaml_cfg.get("compression")
+            if isinstance(compression_cfg, dict):
+                compression_enabled = _coerce_bool(
+                    compression_cfg.get("enabled"), True
+                )
+                idle_enabled = _coerce_bool(
+                    compression_cfg.get("gateway_idle_enabled"), True
+                )
+                gw_data["idle_compression_enabled"] = (
+                    compression_enabled and idle_enabled
+                )
+                for cfg_key, gw_key in (
+                    (
+                        "gateway_idle_delay_seconds",
+                        "idle_compression_delay_seconds",
+                    ),
+                    (
+                        "gateway_idle_check_interval_seconds",
+                        "idle_compression_check_interval_seconds",
+                    ),
+                    (
+                        "gateway_idle_cooldown_seconds",
+                        "idle_compression_cooldown_seconds",
+                    ),
+                    (
+                        "gateway_idle_max_sessions_per_pass",
+                        "idle_compression_max_sessions_per_pass",
+                    ),
+                ):
+                    if cfg_key in compression_cfg:
+                        gw_data[gw_key] = compression_cfg[cfg_key]
 
             if "reset_triggers" in yaml_cfg:
                 gw_data["reset_triggers"] = yaml_cfg["reset_triggers"]
